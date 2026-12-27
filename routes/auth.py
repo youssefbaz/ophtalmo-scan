@@ -328,52 +328,6 @@ def change_password():
     return jsonify({"ok": True})
 
 
-@bp.route('/api/register', methods=['POST'])
-def register():
-    """Create a user account (doctor or patient). Reserved for logged-in doctors."""
-    u = current_user()
-    if not u or u['role'] != 'medecin':
-        return jsonify({"error": "Accès refusé — seul un médecin peut créer des comptes"}), 403
-
-    data       = request.json or {}
-    username   = sanitize(data.get('username', ''), max_len=100)
-    password   = data.get('password', '').strip()
-    role       = sanitize(data.get('role', ''), max_len=20)
-    nom        = sanitize(data.get('nom', ''), max_len=100)
-    prenom     = sanitize(data.get('prenom', ''), max_len=100)
-    patient_id = data.get('patient_id')
-
-    if not all([username, password, role, nom]):
-        return jsonify({"error": "Champs requis : username, password, role, nom"}), 400
-    if role not in ('medecin', 'patient'):
-        return jsonify({"error": "Rôle invalide (medecin | patient)"}), 400
-
-    # Enforce password policy for new accounts
-    ok, err = validate_password(password)
-    if not ok:
-        return jsonify({"error": err}), 400
-
-    db = get_db()
-    # The patient is named in the body, out of reach of the guard on URLs (app.py).
-    if role == 'patient' and patient_id and not medecin_can_access_patient(db, u['id'], patient_id):
-        return jsonify({"error": "Accès refusé"}), 403
-    if db.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone():
-        return jsonify({"error": "Nom d'utilisateur déjà pris"}), 409
-
-    uid = str(uuid.uuid4())[:8].upper()
-    if role == 'patient':  # a patient's name is never stored in clear
-        nom, prenom = encrypt_field(nom), encrypt_field(prenom or '')
-    db.execute(
-        "INSERT INTO users (id, username, password_hash, role, nom, prenom, patient_id) "
-        "VALUES (?,?,?,?,?,?,?)",
-        (uid, username, generate_password_hash(password), role, nom, prenom, patient_id)
-    )
-    log_audit(db, 'user_created', 'users', uid, user_id=u['id'], detail=f"new_user={uid} role={role}",
-              ip_address=get_client_ip(), user_agent=get_user_agent())
-    db.commit()
-    return jsonify({"ok": True, "id": uid, "username": username, "role": role}), 201
-
-
 # ─── PUBLIC: VALIDATE INVITATION TOKEN ────────────────────────────────────────
 
 @bp.route('/api/invite/<token>', methods=['GET'])

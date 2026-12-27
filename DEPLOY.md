@@ -61,7 +61,7 @@ Adjust paths and the upstream port to match your `gunicorn` bind.
 ## 5. Verify boot
 
 ```bash
-curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/api/health
 # {"ok": true, "time": "...", "version": "2.0"}
 ```
 
@@ -75,6 +75,18 @@ The app refuses to boot if:
 - `SECRET_KEY` is unset
 - `SESSION_COOKIE_SECURE` is unset or not exactly `0` / `1`
 - `FIELD_ENCRYPTION_KEY` round-trip test fails
+
+## 5b. Update an existing server
+
+```bash
+cd /opt/ophtalmo && sudo git fetch origin
+git show origin/redesign:deploy/update.sh > /tmp/update.sh
+sudo bash /tmp/update.sh redesign
+```
+The script stops the app, saves the database, `.env` and uploads in `backups/`, installs the
+branch, migrates the database, restarts and checks `/api/ready`. If anything fails it puts the
+old version back (a PostgreSQL database must be restored by hand). Set `APP_DIR`, `SERVICE` or
+`URL` if your installation differs.
 
 ## 6. Backups & restore
 

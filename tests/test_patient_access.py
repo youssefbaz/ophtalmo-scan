@@ -88,10 +88,15 @@ def test_anonymous_gets_401(guarded, route):
     ("/api/consent/grant", {"patient_id": FILE, "consent_type": "ai_analysis"}),
     ("/api/consent/revoke", {"patient_id": FILE, "consent_type": "ai_analysis"}),
     ("/api/rdv", {"patient_id": FILE, "date": "2031-01-01", "heure": "10:00"}),
-    ("/api/register", {"patient_id": FILE, "username": "intrus", "password": "SecurePass@2025!", "role": "patient", "nom": "X", "prenom": "Y"}),
 ])
 def test_strangers_get_403_when_the_patient_is_in_the_body(guarded, user, url, body):
     assert _authed(guarded, user).post(url, json=body).status_code == 403
+
+
+def test_a_doctor_cannot_create_accounts_on_their_own(guarded):
+    """/api/register let any doctor create another doctor without admin approval."""
+    r = _authed(guarded, "medecin_a").post("/api/register", json={"username": "intrus", "password": "SecurePass@2025!", "role": "medecin", "nom": "X"})
+    assert r.status_code in (404, 405)
 
 
 def test_object_ids_do_not_open_another_file(guarded):

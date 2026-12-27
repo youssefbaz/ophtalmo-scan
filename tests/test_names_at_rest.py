@@ -46,8 +46,6 @@ def test_every_way_to_create_an_account(app, db_path, admin):
     made[2] = r["credentials"]["username"]
     r = doc.post("/api/import/csv", json={"content": f"Nom,Prénom,E-mail\n{NOM}3,{PRENOM},\n"}).get_json()
     made[3] = r["added"][0]["credentials"]["username"]
-    made[4] = "register.four"
-    assert doc.post("/api/register", json={**names(4), "username": made[4], "password": PW, "role": "patient", "patient_id": "P_A001"}).status_code == 201
     made[5] = "free.five"
     assert app.test_client().post("/api/patient-register", json={**names(5), "username": made[5], "password": PW, "ddn": "1980-01-01", "email": "a5@example.com"}, headers=XHR).status_code == 201
     # Account made by hand for a patient who has none: the default account name comes from the real name.
