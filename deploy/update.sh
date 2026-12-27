@@ -69,12 +69,12 @@ say "Installation de la version $BRANCH"
 as git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
 as "$PY" -m pip install --quiet -r requirements.txt
 say "Mise à jour de la base"
-as "$PY" -c 'import app; app.create_app()' >/dev/null
+as "$PY" -c 'import app' >/dev/null
 systemctl start "$SERVICE"
 
 say "Vérification"
 for _ in $(seq 30); do
-  if "$PY" -c 'import sys,urllib.request as u; sys.exit(u.urlopen(sys.argv[1], timeout=3).status != 200)' "$URL/api/ready" 2>/dev/null; then
+  if "$PY" -c 'import sys,urllib.request as u; sys.exit(u.urlopen(u.Request(sys.argv[1], headers={"X-Forwarded-Proto": "https"}), timeout=3).status != 200)' "$URL/api/ready" 2>/dev/null; then
     trap - ERR
     echo; echo "Terminé : $(as git log -1 --format='%h %s')"
     echo "Sauvegarde : $SAVE"
