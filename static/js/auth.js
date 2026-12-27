@@ -1,435 +1,364 @@
-// ─── AUTH ─────────────────────────────────────────────────────────────────────
+// ─── CONNEXION, INSCRIPTION, MOT DE PASSE, CONSENTEMENTS ──────────────────────
+// Le balisage est dans templates/index.html (#loginScreen), le style dans portail.css.
 
 const _CONSENT_ITEMS = [
-  { key: 'data_processing',     label: 'Traitement des données personnelles',      desc: 'Vos données médicales sont utilisées exclusivement pour assurer votre suivi médical.',                           required: true  },
-  { key: 'backup_storage',      label: 'Stockage chiffré et sauvegarde',           desc: 'Vos données sont chiffrées et sauvegardées de façon sécurisée.',                                                 required: true  },
-  { key: 'ai_analysis',         label: 'Analyse par intelligence artificielle',    desc: 'L\'IA peut analyser vos documents médicaux pour aider votre médecin dans son diagnostic. Vous pouvez refuser.', required: false },
-  { key: 'data_sharing',        label: 'Partage avec d\'autres professionnels',    desc: 'Partage de vos données avec d\'autres médecins impliqués dans votre prise en charge.',                          required: false },
-  { key: 'research_anonymized', label: 'Recherche médicale anonymisée',            desc: 'Utilisation de vos données de façon anonymisée à des fins de recherche médicale.',                             required: false },
+  { key: 'data_processing',     label: 'Utiliser mes données pour me soigner',             desc: 'Vos données médicales servent uniquement à votre suivi.',                                  required: true  },
+  { key: 'backup_storage',      label: 'Stocker et sauvegarder mes données',               desc: 'Elles sont chiffrées avant d\'être sauvegardées.',                                          required: true  },
+  { key: 'ai_analysis',         label: 'Analyser mes documents avec une IA',               desc: 'L\'IA prépare un brouillon. Votre médecin le vérifie toujours. Vous pouvez refuser.',       required: false },
+  { key: 'data_sharing',        label: 'Partager mon dossier avec d\'autres soignants',    desc: 'Seulement avec les médecins qui participent à vos soins.',                                  required: false },
+  { key: 'research_anonymized', label: 'Aider la recherche, sans mon nom',                 desc: 'Vos données sont rendues anonymes avant d\'être utilisées.',                                required: false },
 ];
+const _byId = id => document.getElementById(id);
 
 function _launchApp() {
-  document.getElementById('loginScreen').style.display = 'none';
-  document.getElementById('mainApp').style.display = 'flex';
+  _byId('loginScreen').style.display = 'none';
+  _byId('mainApp').style.display = 'flex';
   initApp();
+}
+
+/** Suite commune à toute ouverture de session : thème, mot de passe provisoire, consentements, puis l'application. */
+async function startSession(user) {
+  USER = user;
+  if (user.theme) applyTheme(user.theme);
+  if (user.force_password_change) { showAuthPanel('force'); return; }
+  await _checkConsent();
 }
 
 async function _checkConsent() {
   if (!USER || USER.role !== 'patient' || !USER.patient_id) { _launchApp(); return; }
   const status = await api(`/api/consent/status/${USER.patient_id}`);
-  const aiConsent = Array.isArray(status?.consents) && status.consents.find(c => c.consent_type === 'ai_analysis');
-  if (aiConsent?.granted) { _launchApp(); return; }
-  _showConsentScreen();
+  const granted = new Set((status?.consents || []).filter(c => c.granted).map(c => c.consent_type));
+  // Un refus facultatif est respecté : on ne redemande que s'il manque un accord obligatoire.
+  if (_CONSENT_ITEMS.every(c => !c.required || granted.has(c.key))) { _launchApp(); return; }
+  _byId('consentList').innerHTML = _CONSENT_ITEMS.map(c => _consentRow(c, c.required || granted.has(c.key))).join('');
+  showAuthPanel('consent');
 }
-
-function _showConsentScreen() {
-  document.getElementById('loginScreen').innerHTML = `
-    <div class="auth-card" style="max-width:500px;width:100%;padding:32px">
-      <div style="text-align:center;margin-bottom:6px;font-size:30px">🔐</div>
-      <div style="font-size:19px;font-weight:700;text-align:center;margin-bottom:8px">Consentement requis</div>
-      <p style="color:var(--text2);font-size:13px;margin-bottom:22px;text-align:center;line-height:1.6">
-        Avant d'accéder à votre espace patient, veuillez lire et accepter les conditions de traitement de vos données médicales (Loi 09-08).
-      </p>
-      <div id="consentMsg" style="margin-bottom:10px"></div>
-      <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:22px;max-height:52vh;overflow-y:auto;padding-right:4px">
-        ${_CONSENT_ITEMS.map(c => `
-          <label style="display:flex;gap:12px;align-items:flex-start;cursor:${c.required ? 'default' : 'pointer'};background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 16px">
-            <input type="checkbox" id="consent_${c.key}" checked ${c.required ? 'disabled' : ''} style="margin-top:3px;flex-shrink:0;width:16px;height:16px;accent-color:var(--teal)">
-            <div style="flex:1">
-              <div style="font-weight:600;font-size:13px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                ${c.label}
-                ${c.required ? '<span style="font-size:10px;background:var(--teal-dim);color:var(--teal2);padding:1px 8px;border-radius:20px">Obligatoire</span>' : ''}
-              </div>
-              <div style="font-size:12px;color:var(--text2);margin-top:4px;line-height:1.5">${c.desc}</div>
-            </div>
-          </label>`).join('')}
-      </div>
-      <div style="display:flex;flex-direction:column;gap:8px">
-        <button class="btn btn-primary" style="width:100%;font-size:14px;padding:12px" onclick="acceptAllConsents()">
-          ✓ Accepter tout et accéder à mon espace
-        </button>
-        <button class="btn btn-ghost" style="width:100%;font-size:13px;padding:10px" onclick="submitConsent()">
-          Valider ma sélection
-        </button>
-      </div>
-    </div>`;
-  document.getElementById('loginScreen').style.display = 'flex';
+function _consentRow(c, checked) {
+  return `<label class="check consent-row"><input type="checkbox" id="consent_${c.key}" ${checked ? 'checked' : ''} ${c.required ? 'disabled' : ''}>
+    <span><strong>${c.label}</strong>${c.required ? ' <span class="muted">(nécessaire)</span>' : ''}<span class="consent-desc">${c.desc}</span></span></label>`;
 }
 
 async function submitConsent() {
-  const pid   = USER.patient_id;
-  const msgEl = document.getElementById('consentMsg');
-  msgEl.innerHTML = '<div style="color:var(--teal2);font-size:13px;text-align:center">Enregistrement du consentement…</div>';
-  for (const c of _CONSENT_ITEMS) {
-    const el = document.getElementById(`consent_${c.key}`);
-    if (el && el.checked) await api('/api/consent/grant', 'POST', { patient_id: pid, consent_type: c.key });
-  }
-  _launchApp();
+  await _authBusy('panelConsent', async () => {
+    for (const c of _CONSENT_ITEMS) {
+      const on = _byId(`consent_${c.key}`)?.checked;
+      const res = await api(`/api/consent/${on ? 'grant' : 'revoke'}`, 'POST', { patient_id: USER.patient_id, consent_type: c.key });
+      if (!res.ok) { _authMsg('consentMsg', 'error', res.error || "Vos choix n'ont pas pu être enregistrés. Réessayez."); return; }
+    }
+    _launchApp();
+  });
 }
-
 function acceptAllConsents() {
-  // Force-tick every optional checkbox the patient may have unchecked, then submit.
-  for (const c of _CONSENT_ITEMS) {
-    const el = document.getElementById(`consent_${c.key}`);
-    if (el) el.checked = true;
-  }
+  _CONSENT_ITEMS.forEach(c => { const el = _byId(`consent_${c.key}`); if (el) el.checked = true; });
   return submitConsent();
 }
 
-const DEMO = {
-  medecin: {user:'dr.martin', pass:'medecin123', hint:'🩺 Médecin: dr.martin / medecin123'},
-  patient: {user:'patient.marie', pass:'patient123', hint:'🧑 Patient 1: patient.marie / patient123<br>🧑 Patient 2: patient.jp / patient123'}
-};
-
-// ── Panel switcher ──
+// ── Afficher ou masquer un mot de passe ──
 function initPasswordToggles() {
   document.querySelectorAll('input[type="password"]:not([data-pw-init])').forEach(input => {
     input.dataset.pwInit = '1';
     const wrap = document.createElement('div');
     wrap.className = 'pw-wrap';
-    input.parentNode.insertBefore(wrap, input);
-    wrap.appendChild(input);
+    input.replaceWith(wrap);
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'pw-eye';
-    btn.title = 'Afficher / masquer le mot de passe';
-    btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
-    btn.addEventListener('click', () => {
-      const show = input.type === 'password';
-      input.type = show ? 'text' : 'password';
-      btn.innerHTML = show
-        ? `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`
-        : `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`;
-    });
-    wrap.appendChild(btn);
+    const draw = () => {
+      const hidden = input.type === 'password';
+      btn.innerHTML = icon(hidden ? 'eye' : 'eye-off');
+      btn.title = hidden ? 'Afficher le mot de passe' : 'Masquer le mot de passe';
+      btn.setAttribute('aria-label', btn.title);
+    };
+    btn.onclick = () => { input.type = input.type === 'password' ? 'text' : 'password'; draw(); };
+    draw();
+    wrap.append(input, btn);
+    if (input.dataset.pwRules) _drawPwHint(input);
   });
 }
 
+// ── Règles du mot de passe (les mêmes que le serveur) ──
+const _PW_RULES = [
+  [pw => pw.length >= 12, '12 caractères'],
+  [pw => /[A-Z]/.test(pw), 'une majuscule'],
+  [pw => /[a-z]/.test(pw), 'une minuscule'],
+  [pw => /\d/.test(pw), 'un chiffre'],
+  [pw => /[!@#$%^&*()\-_=+\[\]{};:'",.<>/?`~\\|]/.test(pw), 'un signe comme\u00a0!\u00a0ou\u00a0@'],
+];
+function _pwMissing(pw) { return _PW_RULES.filter(([ok]) => !ok(pw || '')).map(([, label]) => label); }
+function _validatePasswordFrontend(pw) {
+  const miss = _pwMissing(pw);
+  return miss.length ? `Il manque dans le mot de passe : ${miss.join(', ')}.` : null;
+}
+/** <input data-pw-rules="idDeLAide"> : l'aide dit ce qui manque, au fil de la saisie. */
+function _drawPwHint(input) {
+  const hint = _byId(input.dataset.pwRules);
+  if (!hint) return;
+  const miss = _pwMissing(input.value);
+  hint.innerHTML = !miss.length ? `<span class="status status-ok">${icon('check', 14)}Mot de passe conforme</span>`
+    : `${input.value ? 'Il manque' : 'Il faut'} ${escH(miss.join(', '))}.`;
+}
+document.addEventListener('input', e => { if (e.target.dataset?.pwRules) _drawPwHint(e.target); });
+
+// ── Panneaux ──
 function showAuthPanel(panel) {
-  const panels = ['Login','Register','Forgot','Reset','Totp'];
-  panels.forEach(p => {
-    const el = document.getElementById('panel' + p);
-    if (el) el.style.display = (p.toLowerCase() === panel) ? '' : 'none';
-  });
-  const subtitles = {
-    login:    'Système de gestion ophtalmologique',
-    register: 'Créer un compte',
-    forgot:   'Réinitialisation du mot de passe',
-    reset:    'Choisir un nouveau mot de passe',
-    totp:     'Authentification à deux facteurs'
-  };
-  document.getElementById('loginSubtitle').textContent = subtitles[panel] || '';
-  // Clear all messages when switching
-  document.querySelectorAll('.auth-msg').forEach(el => { el.style.display = 'none'; el.textContent = ''; });
-  // Reset register role tab when opening register panel
+  document.querySelectorAll('.auth-panel').forEach(el => { el.hidden = el.id.toLowerCase() !== 'panel' + panel; });
+  document.querySelectorAll('.auth-msg').forEach(el => { el.hidden = true; el.textContent = ''; });
+  const screen = _byId('loginScreen');
+  screen.style.display = 'flex';
+  _byId('mainApp').style.display = 'none';
+  screen.scrollTop = 0;
+  if (panel !== 'totp') _pendingLoginCredentials = null;
   if (panel === 'register') { setRegRole('patient'); setPatientRegMethod('free'); }
-  // Focus TOTP input
-  if (panel === 'totp') setTimeout(() => { const el = document.getElementById('totpCode'); if (el) el.focus(); }, 80);
+  if (panel === 'totp') setTotpMode(false);
+  const first = _byId('panel' + panel[0].toUpperCase() + panel.slice(1))?.querySelector('input:not([type=hidden]):not([type=radio]):not([type=checkbox])');
+  if (first && !matchMedia('(pointer: coarse)').matches) first.focus({ preventScroll: true });
 }
 
 function _authMsg(elId, type, text) {
-  const el = document.getElementById(elId);
-  el.className = 'auth-msg auth-msg-' + type;
-  el.textContent = text;
-  el.style.display = 'block';
+  const el = _byId(elId);
+  el.className = `auth-msg notice notice-${type === 'success' ? 'ok' : 'alert'}`;
+  el.innerHTML = `${icon(type === 'success' ? 'check' : 'alert')}<div>${escH(text)}</div>`;
+  el.hidden = false;
 }
-
-function _validatePasswordFrontend(pw) {
-  if (!pw || pw.length < 12) return 'Le mot de passe doit contenir au moins 12 caractères.';
-  if (!/[A-Z]/.test(pw))     return 'Le mot de passe doit contenir au moins une majuscule.';
-  if (!/[a-z]/.test(pw))     return 'Le mot de passe doit contenir au moins une minuscule.';
-  if (!/\d/.test(pw))        return 'Le mot de passe doit contenir au moins un chiffre.';
-  if (!/[!@#$%^&*()\-_=+\[\]{};:\'",.<>/?`~\\|]/.test(pw))
-                             return 'Le mot de passe doit contenir au moins un caractère spécial.';
-  return null; // valid
+/** Bloque le bouton principal du panneau pendant l'envoi (pas de double envoi). */
+async function _authBusy(panelId, fn) {
+  const btn = _byId(panelId).querySelector('[data-submit]');
+  if (btn.getAttribute('aria-busy') === 'true') return;
+  btn.setAttribute('aria-busy', 'true');
+  try { return await fn(); } finally { btn.removeAttribute('aria-busy'); }
 }
 
 function setLoginRole(role, btn) {
-  document.querySelectorAll('.role-tab').forEach(t => t.classList.remove('active'));
-  btn.classList.add('active');
-  const credsEl = document.getElementById('demoCreds');
-  if (credsEl) credsEl.innerHTML = DEMO[role] ? DEMO[role].hint : '';
+  document.querySelectorAll('.role-tab').forEach(b => {
+    b.classList.toggle('active', b === btn);
+    b.setAttribute('aria-pressed', b === btn);
+  });
 }
+// Adresses /medecin et /patient : le choix est déjà fait. Côté médecin, l'administrateur crée les comptes.
+(function initLoginPortal() {
+  const path = window.location.pathname.replace(/\/$/, '');
+  if (path !== '/medecin' && path !== '/patient') return;
+  setLoginRole(path.slice(1), document.querySelector(`.role-tab[data-role="${path.slice(1)}"]`));
+  document.querySelector('.role-tabs').hidden = true;
+  if (path === '/medecin') _byId('authRegisterLink').hidden = true;
+  else _byId('regRoleSeg').hidden = true;
+})();
 
-// Store credentials temporarily during 2FA step
-let _pendingLoginCredentials = null;
+// ── Connexion ──
+let _pendingLoginCredentials = null;   // gardés en mémoire le temps du code de vérification
+
+async function _afterLogin(res) {
+  _pendingLoginCredentials = null;
+  _byId('loginPass').value = '';
+  const me = await api('/me');
+  await startSession({ ...res, ...me, force_password_change: !!(res.force_password_change || me.force_password_change) });
+}
 
 async function doLogin() {
-  const u   = document.getElementById('loginUser').value.trim();
-  const p   = document.getElementById('loginPass').value;
-  if (!u || !p) { _authMsg('loginError','error','Veuillez remplir tous les champs.'); return; }
-  const activeTab = document.querySelector('.role-tab.active');
-  const role = activeTab ? activeTab.dataset.role : 'medecin';
-  const res = await api('/login','POST',{username:u, password:p, role});
-  if (res.ok) {
-    const me = await api('/me');
-    USER = {...res, ...me};
-    if (me.theme) applyTheme(me.theme);
-    if (res.force_password_change || me.force_password_change) {
-      _showForcePasswordChange();
+  const username = _byId('loginUser').value.trim(), password = _byId('loginPass').value;
+  if (!username || !password) { _authMsg('loginError', 'error', 'Entrez votre identifiant et votre mot de passe.'); return; }
+  const role = document.querySelector('.role-tab.active')?.dataset.role || 'medecin';
+  await _authBusy('panelLogin', async () => {
+    const res = await api('/login', 'POST', { username, password, role });
+    if (res.ok) { await _afterLogin(res); return; }
+    if (res.totp_required) {
+      showAuthPanel('totp');
+      _pendingLoginCredentials = { username, password, role };
+      _byId('loginPass').value = '';
       return;
     }
-    _checkConsent();
-  } else if (res.totp_required) {
-    // Server confirmed password OK but 2FA is needed — store creds and show TOTP panel
-    _pendingLoginCredentials = {username: u, password: p, role};
-    showAuthPanel('totp');
-  } else {
-    _authMsg('loginError','error', res.error || 'Identifiants incorrects.');
-  }
+    _authMsg('loginError', 'error', res.error || 'Identifiant ou mot de passe incorrect.');
+  });
 }
 
-function _showForcePasswordChange() {
-  // Replace login screen with a mandatory password change form
-  document.getElementById('loginScreen').innerHTML = `
-    <div class="auth-card" style="max-width:420px;width:100%">
-      <div class="auth-logo">🔒 Changement de mot de passe requis</div>
-      <p style="color:var(--text-2);font-size:13px;margin-bottom:20px;text-align:center">
-        Ce compte utilise un mot de passe temporaire. Vous devez en choisir un nouveau avant de continuer.
-      </p>
-      <div id="forcePwMsg"></div>
-      <div class="form-group">
-        <label class="form-label">Mot de passe actuel</label>
-        <input class="form-input" type="password" id="forcePwCurrent" placeholder="Mot de passe temporaire">
-      </div>
-      <div class="form-group">
-        <label class="form-label">Nouveau mot de passe</label>
-        <input class="form-input" type="password" id="forcePwNew" placeholder="12 caractères minimum">
-      </div>
-      <div class="form-group">
-        <label class="form-label">Confirmer le nouveau mot de passe</label>
-        <input class="form-input" type="password" id="forcePwConfirm" placeholder="Répétez le nouveau mot de passe">
-      </div>
-      <button class="btn btn-primary" style="width:100%" onclick="doForcePasswordChange()">Changer le mot de passe</button>
-    </div>`;
-  document.getElementById('loginScreen').style.display = 'flex';
-}
-
-async function doForcePasswordChange() {
-  const current = document.getElementById('forcePwCurrent').value;
-  const newPw   = document.getElementById('forcePwNew').value;
-  const confirm = document.getElementById('forcePwConfirm').value;
-  const msg     = document.getElementById('forcePwMsg');
-  if (newPw !== confirm) {
-    msg.innerHTML = '<div class="auth-msg auth-msg-error">Les mots de passe ne correspondent pas.</div>'; return;
-  }
-  const res = await api('/api/change-password','POST',{current_password: current, new_password: newPw});
-  if (res.ok) {
-    msg.innerHTML = '<div class="auth-msg auth-msg-success">Mot de passe changé. Connexion en cours…</div>';
-    setTimeout(() => { _checkConsent(); }, 1000);
-  } else {
-    msg.innerHTML = `<div class="auth-msg auth-msg-error">${res.error || 'Erreur lors du changement.'}</div>`;
-  }
+let _totpBackup = false;
+function setTotpMode(backup) {
+  _totpBackup = backup;
+  const input = _byId('totpCode');
+  input.value = '';
+  input.maxLength = backup ? 9 : 6;
+  input.inputMode = backup ? 'text' : 'numeric';
+  _byId('totpLabel').textContent = backup ? 'Code de secours' : 'Code à 6 chiffres';
+  _byId('totpHelp').textContent = backup
+    ? 'Entrez un des codes de secours que vous avez gardés, par exemple A3F2-9E1B. Chaque code sert une seule fois.'
+    : "Ouvrez votre application d'authentification et recopiez le code affiché.";
+  _byId('totpModeBtn').textContent = backup ? "Utiliser l'application" : 'Utiliser un code de secours';
+  _byId('totpError').hidden = true;
+  if (!matchMedia('(pointer: coarse)').matches) input.focus();
 }
 
 async function doLoginTotp() {
   if (!_pendingLoginCredentials) { showAuthPanel('login'); return; }
-  const token = document.getElementById('totpCode').value.trim();
-  if (!token || token.length < 6) { _authMsg('totpError','error','Veuillez entrer le code à 6 chiffres.'); return; }
-  const remember = !!document.getElementById('totpRememberDevice')?.checked;
-  const res = await api('/login','POST',{..._pendingLoginCredentials, totp_token: token, remember_device: remember});
-  if (res.ok) {
-    _pendingLoginCredentials = null;
-    const me = await api('/me');
-    USER = {...res, ...me};
-    if (me.theme) applyTheme(me.theme);
-    if (res.force_password_change || me.force_password_change) {
-      _showForcePasswordChange();
-      return;
-    }
-    _checkConsent();
-  } else {
-    _authMsg('totpError','error', res.error || 'Code invalide.');
-    document.getElementById('totpCode').value = '';
-    document.getElementById('totpCode').focus();
-  }
+  const input = _byId('totpCode'), token = input.value.replace(/\s/g, '');
+  const ok = _totpBackup ? token.replace(/-/g, '').length === 8 : /^\d{6}$/.test(token);
+  if (!ok) { _authMsg('totpError', 'error', _totpBackup ? 'Un code de secours a 8 caractères.' : 'Entrez les 6 chiffres du code.'); return; }
+  await _authBusy('panelTotp', async () => {
+    const res = await api('/login', 'POST', { ..._pendingLoginCredentials, totp_token: token, remember_device: _byId('totpRememberDevice').checked });
+    if (res.ok) { await _afterLogin(res); return; }
+    _authMsg('totpError', 'error', res.error || 'Ce code ne fonctionne pas.');
+    input.value = '';
+    input.focus();
+  });
 }
 
-let _regRole = 'patient';
-let _patientRegMethod = 'invite';
+async function doForcePasswordChange() {
+  const current = _byId('forcePwCurrent').value, next = _byId('forcePwNew').value;
+  const err = !current ? 'Entrez le mot de passe provisoire.' : _validatePasswordFrontend(next)
+    || (next !== _byId('forcePwConfirm').value ? 'Les deux nouveaux mots de passe sont différents.' : null);
+  if (err) { _authMsg('forcePwMsg', 'error', err); return; }
+  await _authBusy('panelForce', async () => {
+    const res = await api('/api/change-password', 'POST', { current_password: current, new_password: next });
+    if (!res.ok) { _authMsg('forcePwMsg', 'error', res.error || "Le mot de passe n'a pas pu être changé."); return; }
+    ['forcePwCurrent', 'forcePwNew', 'forcePwConfirm'].forEach(id => { _byId(id).value = ''; });
+    USER.force_password_change = false;
+    await _checkConsent();
+  });
+}
+
+// ── Inscription ──
+let _regRole = 'patient', _patientRegMethod = 'free';
 
 function setRegRole(role) {
   _regRole = role;
-  document.getElementById('regPatientFields').style.display  = role === 'patient' ? '' : 'none';
-  document.getElementById('regMedecinFields').style.display  = role === 'medecin' ? '' : 'none';
-  document.getElementById('regTabPatient').className = 'btn ' + (role === 'patient' ? 'btn-primary' : 'btn-ghost');
-  document.getElementById('regTabMedecin').className = 'btn ' + (role === 'medecin' ? 'btn-primary' : 'btn-ghost');
-  document.getElementById('regTabPatient').style.flex = document.getElementById('regTabMedecin').style.flex = '1';
-  document.getElementById('regTabPatient').style.justifyContent = document.getElementById('regTabMedecin').style.justifyContent = 'center';
-  document.getElementById('regTabPatient').style.fontSize = document.getElementById('regTabMedecin').style.fontSize = '13px';
-  document.getElementById('registerMsg').innerHTML = '';
+  _byId('regPatientFields').hidden = role !== 'patient';
+  _byId('regMedecinFields').hidden = role !== 'medecin';
+  _byId('regTabPatient').setAttribute('aria-pressed', role === 'patient');
+  _byId('regTabMedecin').setAttribute('aria-pressed', role === 'medecin');
+  _byId('registerSub').textContent = role === 'medecin'
+    ? "Un administrateur vérifie chaque demande avant d'ouvrir le compte."
+    : 'Pour voir vos rendez-vous et écrire à votre médecin.';
+  _byId('registerMsg').hidden = true;
 }
-
 function setPatientRegMethod(method) {
   _patientRegMethod = method;
-  document.getElementById('regFreeFields').style.display   = method === 'free'   ? '' : 'none';
-  document.getElementById('regInviteFields').style.display = method === 'invite' ? '' : 'none';
-  const btnFree   = document.getElementById('regPatSubFree');
-  const btnInvite = document.getElementById('regPatSubInvite');
-  if (btnFree)   { btnFree.className   = 'btn ' + (method === 'free'   ? 'btn-primary' : 'btn-ghost'); btnFree.style.cssText   += ';flex:1;justify-content:center;font-size:12px;border-radius:0;border:none'; }
-  if (btnInvite) { btnInvite.className = 'btn ' + (method === 'invite' ? 'btn-primary' : 'btn-ghost'); btnInvite.style.cssText += ';flex:1;justify-content:center;font-size:12px;border-radius:0;border:none;border-left:1px solid var(--border)'; }
-  document.getElementById('registerMsg').innerHTML = '';
+  _byId('regPatSubFree').checked = method === 'free';
+  _byId('regPatSubInvite').checked = method === 'invite';
+  _byId('regFreeFields').hidden = method !== 'free';
+  _byId('regInviteFields').hidden = method !== 'invite';
+  _byId('registerMsg').hidden = true;
 }
 
-// Doctor search for registration
 let _doctorSearchDebounce = null;
-let _selectedDoctorId = null;
-
 function debounceSearchDoctor(val) {
   clearTimeout(_doctorSearchDebounce);
-  const dd = document.getElementById('regDoctorDropdown');
-  if (!val || val.length < 2) { dd.style.display = 'none'; return; }
+  const dd = _byId('regDoctorDropdown');
+  if (!val || val.trim().length < 2) { dd.hidden = true; return; }
   _doctorSearchDebounce = setTimeout(async () => {
-    const doctors = await api(`/api/doctors/search?q=${encodeURIComponent(val)}`);
-    if (!Array.isArray(doctors) || doctors.length === 0) { dd.style.display = 'none'; return; }
-    dd.innerHTML = doctors.map(d =>
-      `<div onclick="selectDoctor('${d.id}','${(d.prenom+' '+d.nom).replace(/'/g,"\\'")}','${d.medecin_code}')"
-            style="padding:10px 14px;cursor:pointer;font-size:13px;border-bottom:1px solid var(--border)"
-            onmouseover="this.style.background='var(--teal-dim)'" onmouseout="this.style.background=''">
-        🩺 Dr. ${d.prenom} ${d.nom} <span style="color:var(--teal2);font-size:11px">${d.medecin_code}</span>
-      </div>`
-    ).join('');
-    dd.style.display = '';
-  }, 350);
+    const doctors = await api(`/api/doctors/search?q=${encodeURIComponent(val.trim())}`);
+    dd.innerHTML = doctorOptionsHTML(doctors);
+    dd.hidden = false;
+  }, 300);
 }
-
-function selectDoctor(id, name, code) {
-  _selectedDoctorId = id;
-  document.getElementById('regDoctorId').value = id;
-  document.getElementById('regDoctorSearch').value = '';
-  document.getElementById('regDoctorDropdown').style.display = 'none';
-  document.getElementById('regDoctorSelectedName').textContent = `🩺 Dr. ${name} (${code})`;
-  document.getElementById('regDoctorSelected').style.display = 'flex';
+/** Résultats d'une recherche de médecin : boutons .pick-doctor avec data-id et data-name. */
+function doctorOptionsHTML(list) {
+  if (!Array.isArray(list)) return `<p class="pick-empty">${escH(list?.error || "La recherche n'a pas abouti.")}</p>`;
+  if (!list.length) return '<p class="pick-empty">Aucun médecin à ce nom.</p>';
+  return list.map(d => { const name = drLabel(`${d.prenom || ''} ${d.nom || ''}`); return `<button type="button" class="pick-doctor" data-id="${escA(d.id)}" data-name="${escA(name)}">${escH(name)}${d.medecin_code ? `<span class="muted">${escH(d.medecin_code)}</span>` : ''}</button>`; }).join('');
 }
-
+/** « Jean Dr. Martin », « Dr. Martin », « Martin » → « Dr Jean Martin », « Dr Martin ». */
+function drLabel(name) {
+  const n = String(name || '').replace(/\bdr\b\.?\s*/gi, '').replace(/\s+/g, ' ').trim();
+  return n ? `Dr ${n}` : 'Médecin';
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('#regDoctorDropdown .pick-doctor');
+  if (b) selectDoctor(b.dataset.id, b.dataset.name);
+});
+function selectDoctor(id, name) {
+  _byId('regDoctorId').value = id;
+  _byId('regDoctorSearch').value = '';
+  _byId('regDoctorSearch').hidden = true;
+  _byId('regDoctorDropdown').hidden = true;
+  _byId('regDoctorSelectedName').textContent = name;
+  _byId('regDoctorSelected').hidden = false;
+}
 function clearDoctorSelection() {
-  _selectedDoctorId = null;
-  document.getElementById('regDoctorId').value = '';
-  document.getElementById('regDoctorSearch').value = '';
-  document.getElementById('regDoctorSelected').style.display = 'none';
+  _byId('regDoctorId').value = '';
+  _byId('regDoctorSelected').hidden = true;
+  _byId('regDoctorSearch').hidden = false;
+  _byId('regDoctorSearch').focus();
 }
 
 let _inviteDebounce = null;
 function debounceCheckInvite(val) {
   clearTimeout(_inviteDebounce);
-  const msgEl = document.getElementById('regInviteMsg');
-  const infoEl = document.getElementById('regInviteInfo');
-  if (!val.trim()) { msgEl.innerHTML = ''; infoEl.style.display='none'; return; }
+  const msg = _byId('regInviteMsg');
+  if (!val.trim()) { msg.textContent = "Le lien de l'e-mail remplit ce champ tout seul."; return; }
   _inviteDebounce = setTimeout(async () => {
-    const res = await api(`/api/invite/${encodeURIComponent(val.trim())}`, 'GET');
-    if (res.ok) {
-      infoEl.textContent = `✅ Bonjour ${res.prenom} ${res.nom} — lien valide.`;
-      infoEl.style.display = '';
-      msgEl.innerHTML = '';
-    } else {
-      infoEl.style.display = 'none';
-      msgEl.innerHTML = `<span style="color:var(--red)">${res.error || 'Lien invalide.'}</span>`;
-    }
-  }, 600);
+    const res = await api(`/api/invite/${encodeURIComponent(val.trim())}`);
+    msg.innerHTML = res.ok
+      ? `<span class="status status-ok">${icon('check', 14)}Invitation valide pour ${escH(res.prenom)} ${escH(res.nom)}</span>`
+      : `<span class="alert-text">${escH(res.error || 'Ce code ne fonctionne pas.')}</span>`;
+  }, 500);
 }
 
 async function doRegister() {
-  const username  = document.getElementById('regUsername').value.trim();
-  const password  = document.getElementById('regPassword').value;
-  const password2 = document.getElementById('regPassword2').value;
-  if (!username || !password) {
-    _authMsg('registerMsg','error','Tous les champs sont requis.'); return;
-  }
-  const _pwErr = _validatePasswordFrontend(password);
-  if (_pwErr) { _authMsg('registerMsg','error', _pwErr); return; }
-  if (password !== password2) {
-    _authMsg('registerMsg','error','Les mots de passe ne correspondent pas.'); return;
-  }
+  const val = id => _byId(id).value.trim();
+  const username = val('regUsername'), password = _byId('regPassword').value;
+  const fail = m => _authMsg('registerMsg', 'error', m);
+  const mail = v => /^\S+@\S+\.\S+$/.test(v);
+  let url = '/api/patient-register', body;
 
-  if (_regRole === 'patient') {
-    if (_patientRegMethod === 'invite') {
-      const token = document.getElementById('regInviteToken').value.trim();
-      if (!token) { _authMsg('registerMsg','error','Veuillez coller votre token d\'invitation.'); return; }
-      const res = await api('/api/patient-register','POST',{invite_token:token,username,password});
-      if (res.ok) {
-        _authMsg('registerMsg','success','Compte créé avec succès ! Vous pouvez vous connecter.');
-        setTimeout(() => showAuthPanel('login'), 2200);
-      } else {
-        _authMsg('registerMsg','error', res.error || 'Erreur lors de la création du compte.');
-      }
-    } else {
-      // free registration
-      const nom        = document.getElementById('regPatNom').value.trim();
-      const prenom     = document.getElementById('regPatPrenom').value.trim();
-      const ddn        = document.getElementById('regPatDdn').value;
-      const email      = document.getElementById('regPatEmail').value.trim();
-      const medecin_id = document.getElementById('regDoctorId').value || '';
-      if (!nom || !prenom || !ddn) {
-        _authMsg('registerMsg','error','Nom, prénom et date de naissance sont requis.'); return;
-      }
-      if (!email || !email.includes('@')) {
-        _authMsg('registerMsg','error','L\'adresse email est obligatoire.'); return;
-      }
-      const res = await api('/api/patient-register','POST',{nom,prenom,ddn,email,medecin_id,username,password});
-      if (res.ok) {
-        _authMsg('registerMsg','success','Compte créé avec succès ! Vous pouvez vous connecter.');
-        setTimeout(() => showAuthPanel('login'), 2200);
-      } else {
-        _authMsg('registerMsg','error', res.error || 'Erreur lors de la création du compte.');
-      }
-    }
+  if (_regRole === 'medecin') {
+    url = '/api/register-medecin';
+    body = { nom: val('regNom'), prenom: val('regPrenom'), email: val('regEmail'), organisation: val('regOrganisation'), date_naissance: _byId('regDateNaissance').value };
+    if (!body.nom || !body.prenom) return fail('Entrez votre nom et votre prénom.');
+    if (!mail(body.email)) return fail('Entrez une adresse e-mail valide.');
+  } else if (_patientRegMethod === 'invite') {
+    body = { invite_token: val('regInviteToken') };
+    if (!body.invite_token) return fail("Entrez votre code d'invitation.");
   } else {
-    const nom            = document.getElementById('regNom').value.trim();
-    const prenom         = document.getElementById('regPrenom').value.trim();
-    const email          = document.getElementById('regEmail').value.trim();
-    const organisation   = document.getElementById('regOrganisation').value.trim();
-    const date_naissance = document.getElementById('regDateNaissance').value;
-    if (!nom || !prenom) { _authMsg('registerMsg','error','Nom et prénom sont requis.'); return; }
-    if (!email) { _authMsg('registerMsg','error','L\'adresse email est obligatoire.'); return; }
-    const res = await api('/api/register-medecin','POST',{username,password,nom,prenom,email,organisation,date_naissance});
-    if (res.ok) {
-      _authMsg('registerMsg','success', res.message || 'Demande envoyée ! Un administrateur validera votre compte.');
-      setTimeout(() => showAuthPanel('login'), 3000);
-    } else {
-      _authMsg('registerMsg','error', res.error || 'Erreur lors de la création du compte.');
-    }
+    body = { nom: val('regPatNom'), prenom: val('regPatPrenom'), ddn: _byId('regPatDdn').value, email: val('regPatEmail'), medecin_id: _byId('regDoctorId').value || '' };
+    if (!body.nom || !body.prenom || !body.ddn) return fail('Entrez votre nom, votre prénom et votre date de naissance.');
+    if (!mail(body.email)) return fail('Entrez une adresse e-mail valide.');
   }
+  if (username.length < 3) return fail("L'identifiant doit avoir au moins 3 caractères.");
+  const pwErr = _validatePasswordFrontend(password);
+  if (pwErr) return fail(pwErr);
+  if (password !== _byId('regPassword2').value) return fail('Les deux mots de passe sont différents.');
+
+  await _authBusy('panelRegister', async () => {
+    const res = await api(url, 'POST', { ...body, username, password });
+    if (!res.ok) { fail(res.error || "Le compte n'a pas pu être créé."); return; }
+    _byId('panelRegister').reset();
+    _byId('regDoctorId').value = '';
+    showAuthPanel('login');
+    setLoginRole(_regRole, document.querySelector(`.role-tab[data-role="${_regRole}"]`));
+    _byId('loginUser').value = username;
+    _authMsg('loginError', 'success', _regRole === 'medecin'
+      ? 'Demande envoyée. Vous pourrez vous connecter quand un administrateur aura ouvert votre compte.'
+      : 'Votre compte est créé. Vous pouvez vous connecter.');
+  });
 }
 
+// ── Mot de passe oublié ──
 async function doForgotPassword() {
-  const username = document.getElementById('forgotUsername').value.trim();
-  if (!username) { _authMsg('forgotMsg','error','Veuillez entrer votre identifiant.'); return; }
-  const res = await api('/api/forgot-password','POST',{username});
-  _authMsg('forgotMsg', res.ok ? 'success' : 'error',
-    res.message || (res.ok ? 'Email envoyé si le compte existe.' : res.error));
+  const username = _byId('forgotUsername').value.trim();
+  if (!username) { _authMsg('forgotMsg', 'error', 'Entrez votre identifiant.'); return; }
+  await _authBusy('panelForgot', async () => {
+    const res = await api('/api/forgot-password', 'POST', { username });
+    if (res.ok && res.email_available === false) _authMsg('forgotMsg', 'error', res.message);
+    else if (res.ok) _authMsg('forgotMsg', 'success', 'Si ce compte existe et possède un e-mail, le lien est parti. Regardez aussi dans les courriers indésirables.');
+    else _authMsg('forgotMsg', 'error', res.error || "La demande n'a pas pu être envoyée.");
+  });
 }
-
 async function doResetPassword() {
-  const token     = document.getElementById('resetToken').value;
-  const password  = document.getElementById('resetPassword').value;
-  const password2 = document.getElementById('resetPassword2').value;
-  const _pwErr2 = _validatePasswordFrontend(password);
-  if (_pwErr2) { _authMsg('resetMsg','error', _pwErr2); return; }
-  if (password !== password2) {
-    _authMsg('resetMsg','error','Les mots de passe ne correspondent pas.'); return;
-  }
-  const res = await api('/api/reset-password','POST',{token, new_password: password});
-  if (res.ok) {
-    _authMsg('resetMsg','success','Mot de passe réinitialisé ! Vous pouvez vous connecter.');
-    setTimeout(() => {
-      window.history.replaceState({},'','/');
-      showAuthPanel('login');
-    }, 2200);
-  } else {
-    _authMsg('resetMsg','error', res.error || 'Lien invalide ou expiré.');
-  }
+  const password = _byId('resetPassword').value;
+  const err = _validatePasswordFrontend(password) || (password !== _byId('resetPassword2').value ? 'Les deux mots de passe sont différents.' : null);
+  if (err) { _authMsg('resetMsg', 'error', err); return; }
+  await _authBusy('panelReset', async () => {
+    const res = await api('/api/reset-password', 'POST', { token: _byId('resetToken').value, new_password: password });
+    if (!res.ok) { _authMsg('resetMsg', 'error', res.error || "Ce lien n'est plus valable."); return; }
+    _byId('panelReset').reset();
+    window.history.replaceState({}, '', '/');
+    showAuthPanel('login');
+    _authMsg('loginError', 'success', 'Mot de passe enregistré. Vous pouvez vous connecter.');
+  });
 }
 
+/** Déconnexion : la page est rechargée pour ne laisser aucune donnée de patient en mémoire. */
 async function doLogout() {
-  await api('/logout','POST');
-  USER = null; currentPatientId = null;
-  currentView = null; _viewHistory = [];
-  MEDECINS = []; aiContext = ''; aiContextPid = '';
-  const mc = document.getElementById('mainContent'); if (mc) mc.innerHTML = '';
-  const sn = document.getElementById('sidebarNav'); if (sn) sn.innerHTML = '';
-  const bn = document.getElementById('bottomNav'); if (bn) bn.innerHTML = '';
-  document.getElementById('loginScreen').style.display = 'flex';
-  document.getElementById('mainApp').style.display = 'none';
-  showAuthPanel('login');
+  const res = await api('/logout', 'POST');
+  if (!res.ok) { toast(res.error || "La déconnexion n'a pas abouti. Réessayez.", 'error'); return; }
+  window.location.replace(window.location.pathname);
 }
-

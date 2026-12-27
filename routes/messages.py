@@ -1,53 +1,14 @@
-import uuid, datetime, threading, logging, os, base64
-from flask import Blueprint, request, jsonify, current_app, Response
+import uuid, datetime, threading, logging, os
+from flask import Blueprint, request, jsonify, Response
 from database import get_db, current_user, add_notif, medecin_can_access_patient
 from security_utils import encrypt_field, decrypt_field, decrypt_patient
+from routes._audio import (
+    save_audio, load_audio, detect_audio_mime, AUDIO_MAX_BYTES, AUDIO_MAX_SECONDS,
+)
 
 logger = logging.getLogger(__name__)
 
 bp = Blueprint('messages', __name__)
-
-
-# ─── AUDIO STORAGE ───────────────────────────────────────────────────────────
-_AUDIO_DIR = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), '..', 'uploads', 'messages'
-)
-_AUDIO_MAX_BYTES = 8 * 1024 * 1024   # 8 MB — ~8 min of opus
-_AUDIO_MAX_SECONDS = 180             # 3 min cap — enforced client-side, sanity-checked here
-
-# (magic_bytes, mime, offset)
-_ALLOWED_AUDIO_MAGIC = [
-    (b'\x1aE\xdf\xa3',  'audio/webm', 0),   # EBML / WebM / Matroska container
-    (b'OggS',           'audio/ogg',  0),
-    (b'ID3',            'audio/mpeg', 0),
-    (b'\xff\xfb',       'audio/mpeg', 0),   # MP3 without ID3
-    (b'\xff\xf3',       'audio/mpeg', 0),
-    (b'\xff\xf2',       'audio/mpeg', 0),
-]
-
-
-def _detect_audio_mime(raw: bytes) -> str | None:
-    for magic, mime, off in _ALLOWED_AUDIO_MAGIC:
-        if raw[off:off + len(magic)] == magic:
-            return mime
-    return None
-
-
-def _save_audio_file(mid: str, raw_bytes: bytes) -> str:
-    """Fernet-encrypt the audio bytes (base64-wrapped) and write to disk."""
-    os.makedirs(_AUDIO_DIR, exist_ok=True)
-    path = os.path.join(_AUDIO_DIR, f"{mid}.enc")
-    payload_b64 = base64.b64encode(raw_bytes).decode('ascii')
-    encrypted = encrypt_field(payload_b64)
-    with open(path, 'w', encoding='ascii') as f:
-        f.write(encrypted)
-    return path
-
-
-def _load_audio_bytes(path: str) -> bytes:
-    with open(path, 'r', encoding='ascii') as f:
-        encrypted = f.read().strip()
-    return base64.b64decode(decrypt_field(encrypted))
 
 
 # ─── HELPERS ─────────────────────────────────────────────────────────────────
@@ -108,8 +69,21 @@ def _primary_medecin_for_patient(db, pid: str) -> str | None:
     return row['medecin_id'] if row else None
 
 
-def _get_or_open_conversation(db, pid: str, medecin_id: str, subject_seed: str) -> str:
-    """Return the id of the most recent open conversation between pid/medecin_id, or create one."""
+def _requested_conversation() -> str:
+    """conversation_id sent with a reply (JSON or multipart)."""
+    if request.content_type and request.content_type.startswith('multipart/'):
+        return (request.form.get('conversation_id') or '').strip()
+    return str((request.get_json(silent=True) or {}).get('conversation_id') or '').strip()
+
+
+def _get_or_open_conversation(db, pid: str, medecin_id: str, subject_seed: str, wanted: str = '') -> str:
+    """Return `wanted` if it is an open conversation of this patient with this doctor,
+    else the most recent open one, else a new one."""
+    if wanted and db.execute(
+        "SELECT 1 FROM conversations WHERE id=? AND patient_id=? AND medecin_id=? AND status='open'",
+        (wanted, pid, medecin_id)
+    ).fetchone():
+        return wanted
     row = db.execute(
         "SELECT id FROM conversations WHERE patient_id=? AND medecin_id=? AND status='open' "
         "ORDER BY last_message_at DESC LIMIT 1",
@@ -166,16 +140,16 @@ def _parse_message_payload():
         rdv_id = (data.get('rdv_id') or '').strip()
 
     if audio_bytes:
-        if len(audio_bytes) > _AUDIO_MAX_BYTES:
+        if len(audio_bytes) > AUDIO_MAX_BYTES:
             return contenu, b'', 0, rdv_id, (
                 jsonify({"error": "Fichier audio trop volumineux"}), 413
             )
-        if _detect_audio_mime(audio_bytes[:32]) is None:
+        if detect_audio_mime(audio_bytes[:32]) is None:
             return contenu, b'', 0, rdv_id, (
                 jsonify({"error": "Format audio non supporté"}), 400
             )
-        if duration < 0 or duration > _AUDIO_MAX_SECONDS:
-            duration = min(max(duration, 0), _AUDIO_MAX_SECONDS)
+        if duration < 0 or duration > AUDIO_MAX_SECONDS:
+            duration = min(max(duration, 0), AUDIO_MAX_SECONDS)
 
     if not contenu and not audio_bytes:
         return contenu, b'', 0, rdv_id, (
@@ -185,11 +159,10 @@ def _parse_message_payload():
     return contenu, audio_bytes, duration, rdv_id, None
 
 
-def _email_message_async(app, to_address, prenom, nom, contenu, doctor_name, rdv_info):
+def _email_message_async(host, to_address, prenom, nom, contenu, doctor_name, rdv_info):
     def _run():
         try:
             from email_notif import send_message_email
-            host = app.config.get('APP_HOST', '')
             send_message_email(to_address, prenom, nom, contenu, doctor_name, rdv_info, host)
         except Exception as e:
             logger.error(f"send_message_email failed: {e}")
@@ -217,9 +190,9 @@ def send_message(pid):
     if err:
         return err
 
-    cid = _get_or_open_conversation(db, pid, u['id'], contenu or 'Message vocal')
+    cid = _get_or_open_conversation(db, pid, u['id'], contenu or 'Message vocal', _requested_conversation())
     mid = "MSG" + str(uuid.uuid4())[:6].upper()
-    audio_path = _save_audio_file(mid, audio_bytes) if audio_bytes else ''
+    audio_path = save_audio('messages', mid, audio_bytes) if audio_bytes else ''
     now = _insert_message(
         db, mid=mid, cid=cid, pid=pid, medecin_id=u['id'], sender_role='medecin',
         contenu=contenu, audio_path=audio_path, audio_duration_sec=duration, rdv_id=rdv_id
@@ -227,7 +200,7 @@ def send_message(pid):
 
     doctor_label = f"Dr. {u.get('prenom','')} {u.get('nom','')}".strip()
     add_notif(db, "message_medecin",
-              f"✉ Message de {doctor_label}",
+              f"Message de {doctor_label}",
               "medecin", pid,
               {"message_id": mid, "conversation_id": cid, "has_audio": bool(audio_path)},
               medecin_id=u['id'],
@@ -235,7 +208,9 @@ def send_message(pid):
     db.commit()
 
     patient_email = p.get('email', '')
-    if patient_email and '@' in patient_email:
+    import email_notif
+    emailing = bool(patient_email and '@' in patient_email and email_notif._smtp_available())
+    if emailing:
         rdv_info = None
         if rdv_id:
             rdv_row = db.execute(
@@ -243,9 +218,9 @@ def send_message(pid):
             ).fetchone()
             if rdv_row:
                 rdv_info = dict(rdv_row)
-        email_body = contenu or "🎤 Vous avez reçu un message vocal. Connectez-vous pour l'écouter."
+        email_body = contenu or "Vous avez reçu un message vocal. Connectez-vous pour l'écouter."
         _email_message_async(
-            current_app._get_current_object(),
+            request.host_url.rstrip('/'),
             patient_email,
             p.get('prenom', ''), p.get('nom', ''),
             email_body, doctor_label, rdv_info
@@ -253,6 +228,7 @@ def send_message(pid):
 
     return jsonify({
         "ok": True,
+        "emailing": emailing,      # being sent in the background, not yet delivered
         "message": {
             "id": mid, "conversation_id": cid, "patient_id": pid,
             "medecin_id": u['id'], "sender_role": 'medecin',
@@ -297,10 +273,17 @@ def patient_send_message(pid):
             (cid, pid, medecin_id, _enc(snippet), 'open', now_ts, now_ts)
         )
     else:
-        cid = _get_or_open_conversation(db, pid, medecin_id, contenu or 'Message vocal')
+        wanted = _requested_conversation()
+        # A reply goes to the doctor of that conversation, who may not be the primary one.
+        own = db.execute(
+            "SELECT medecin_id FROM conversations WHERE id=? AND patient_id=? AND status='open'", (wanted, pid)
+        ).fetchone() if wanted else None
+        if own:
+            medecin_id = own['medecin_id']
+        cid = _get_or_open_conversation(db, pid, medecin_id, contenu or 'Message vocal', wanted)
 
     mid = "MSG" + str(uuid.uuid4())[:6].upper()
-    audio_path = _save_audio_file(mid, audio_bytes) if audio_bytes else ''
+    audio_path = save_audio('messages', mid, audio_bytes) if audio_bytes else ''
     now = _insert_message(
         db, mid=mid, cid=cid, pid=pid, medecin_id=medecin_id, sender_role='patient',
         contenu=contenu, audio_path=audio_path, audio_duration_sec=duration, rdv_id=rdv_id
@@ -310,7 +293,7 @@ def patient_send_message(pid):
     p = decrypt_patient(dict(p_row)) if p_row else {}
     patient_label = f"{p.get('prenom','')} {p.get('nom','')}".strip() or 'Patient'
     add_notif(db, "message_patient",
-              f"✉ Message de {patient_label}",
+              f"Message de {patient_label}",
               "patient", pid,
               {"message_id": mid, "conversation_id": cid, "has_audio": bool(audio_path)},
               medecin_id=medecin_id,
@@ -373,7 +356,7 @@ def list_conversations(pid):
             preview_text = _dec(last['contenu'] or '')
             conv['last_preview'] = (
                 preview_text[:80] if preview_text
-                else ('🎤 Message vocal' if has_audio else '')
+                else ('Message vocal' if has_audio else '')
             )
             conv['last_sender_role'] = last['sender_role'] or 'medecin'
         else:
@@ -467,12 +450,12 @@ def get_message_audio(mid):
     if not os.path.exists(path):
         return jsonify({"error": "Fichier audio manquant"}), 404
     try:
-        raw = _load_audio_bytes(path)
+        raw = load_audio(path)
     except Exception as e:
         logger.warning("audio decrypt failed for %s: %s", mid, e)
         return jsonify({"error": "Lecture audio impossible"}), 500
 
-    mime = _detect_audio_mime(raw[:32]) or 'audio/webm'
+    mime = detect_audio_mime(raw[:32]) or 'audio/webm'
     return Response(raw, mimetype=mime, headers={
         "Cache-Control": "private, max-age=0, no-store",
         "Content-Length": str(len(raw)),

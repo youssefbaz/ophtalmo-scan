@@ -21,43 +21,41 @@ def _decrypt_message(msg: str) -> str:
     return _FERNET_RE.sub(_replace, msg)
 
 
+# Read and cleared are kept per user (notification_state): the doctor's copy and the
+# patient's copy of the same event live separate lives. notifications.lu only says that
+# some doctor has read it, and is no longer used for display.
+_STATE = "LEFT JOIN notification_state s ON s.notification_id = n.id AND s.user_id = ?"
+
+
+def _scope(u):
+    """(SQL condition on n, params): the notifications this user receives."""
+    if u['role'] == 'medecin':
+        # Sent to me, about a patient of mine, or to every doctor (admin events excluded)
+        return ("""(n.medecin_id = ? OR n.patient_id IN (SELECT id FROM patients WHERE medecin_id = ?)
+                 OR (COALESCE(n.patient_id, '') = '' AND COALESCE(n.medecin_id, '') = '' AND n.from_role != 'admin'))""",
+                (u['id'], u['id']))
+    if u['role'] == 'patient':
+        return "n.patient_id = ? AND n.from_role = 'medecin' AND n.type != 'patient_added'", (u.get('patient_id'),)
+    return "1 = 0", ()
+
+
 @bp.route('/api/notifications', methods=['GET'])
 def get_notifications():
     u = current_user()
     if not u:
         return jsonify([]), 401
     db = get_db()
-
-    if u['role'] == 'medecin':
-        # Show notifications:
-        #   1. Explicitly targeted at this doctor (medecin_id = me)
-        #   2. From patients in this doctor's roster (patient_id IN my patients)
-        #   3. System-wide broadcasts (no patient_id, no medecin_id) but NOT admin actions
-        # Exclude anything sent by 'admin' with no patient — those are admin-only events
-        rows = db.execute("""
-            SELECT n.* FROM notifications n
-            WHERE n.medecin_id = ?
-               OR n.patient_id IN (
-                   SELECT id FROM patients WHERE medecin_id = ?
-               )
-               OR (
-                   (n.patient_id IS NULL OR n.patient_id = '')
-                   AND (n.medecin_id IS NULL OR n.medecin_id = '')
-                   AND n.from_role != 'admin'
-               )
-            ORDER BY n.date DESC LIMIT 30
-        """, (u['id'], u['id'])).fetchall()
-    else:
-        rows = db.execute(
-            "SELECT * FROM notifications WHERE patient_id=? AND from_role='medecin' "
-            "ORDER BY date DESC LIMIT 10",
-            (u.get('patient_id'),)
-        ).fetchall()
+    scope, params = _scope(u)
+    rows = db.execute(f"""
+        SELECT n.*, COALESCE(s.lu, 0) AS mine_lu FROM notifications n {_STATE}
+        WHERE {scope} AND COALESCE(s.hidden, 0) = 0
+        ORDER BY n.date DESC LIMIT {30 if u['role'] == 'medecin' else 10}
+    """, (u['id'], *params)).fetchall()
 
     result = []
     for row in rows:
         n = dict(row)
-        n['lu'] = bool(n['lu'])
+        n['lu'] = bool(n.pop('mine_lu'))
         n['message'] = _decrypt_message(n.get('message') or '')
         try:
             n['data'] = json.loads(n.get('data') or '{}')
@@ -87,9 +85,8 @@ def stream_notifications():
         return Response('data: {"error":"unauthenticated"}\n\n',
                         mimetype='text/event-stream', status=401)
 
-    uid      = u['id']
-    role     = u['role']
-    pat_id   = u.get('patient_id')
+    scope, params = _scope(u)
+    params   = (u['id'], *params)
     deadline = time.monotonic() + _SSE_MAX_DURATION
 
     def _generate():
@@ -97,34 +94,9 @@ def stream_notifications():
         while time.monotonic() < deadline:
             try:
                 db = get_db()
-                if role == 'medecin':
-                    row = db.execute("""
-                        SELECT id FROM notifications n
-                        WHERE n.medecin_id = ?
-                           OR n.patient_id IN (SELECT id FROM patients WHERE medecin_id = ?)
-                           OR (
-                               (n.patient_id IS NULL OR n.patient_id = '')
-                               AND (n.medecin_id IS NULL OR n.medecin_id = '')
-                               AND n.from_role != 'admin'
-                           )
-                        ORDER BY n.date DESC LIMIT 1
-                    """, (uid, uid)).fetchone()
-                    unread = db.execute(
-                        "SELECT COUNT(*) FROM notifications n "
-                        "WHERE n.lu=0 AND (n.medecin_id=? OR n.patient_id IN "
-                        "(SELECT id FROM patients WHERE medecin_id=?))",
-                        (uid, uid)
-                    ).fetchone()[0]
-                else:
-                    row = db.execute(
-                        "SELECT id FROM notifications WHERE patient_id=? AND from_role='medecin' "
-                        "ORDER BY date DESC LIMIT 1",
-                        (pat_id,)
-                    ).fetchone()
-                    unread = db.execute(
-                        "SELECT COUNT(*) FROM notifications WHERE patient_id=? AND lu=0",
-                        (pat_id,)
-                    ).fetchone()[0]
+                where = f"FROM notifications n {_STATE} WHERE {scope} AND COALESCE(s.hidden, 0) = 0"
+                row = db.execute(f"SELECT n.id {where} ORDER BY n.date DESC LIMIT 1", params).fetchone()
+                unread = db.execute(f"SELECT COUNT(*) {where} AND COALESCE(s.lu, 0) = 0", params).fetchone()[0]
 
                 latest_id = row['id'] if row else None
                 if latest_id != last_seen_id:
@@ -153,28 +125,31 @@ def mark_lu(nid):
     if not u:
         return jsonify({"error": "Non connecté"}), 401
     db = get_db()
-    db.execute("UPDATE notifications SET lu=1 WHERE id=?", (nid,))
+    scope, params = _scope(u)
+    if not db.execute(f"SELECT 1 FROM notifications n WHERE n.id=? AND {scope}", (nid, *params)).fetchone():
+        return jsonify({"error": "Notification non trouvée"}), 404
+    db.execute(
+        "INSERT INTO notification_state (notification_id, user_id, lu, hidden) VALUES (?,?,1,0) "
+        "ON CONFLICT (notification_id, user_id) DO UPDATE SET lu=1", (nid, u['id'])
+    )
+    if u['role'] == 'medecin':
+        db.execute("UPDATE notifications SET lu=1 WHERE id=?", (nid,))
     db.commit()
     return jsonify({"ok": True})
 
 
 @bp.route('/api/notifications', methods=['DELETE'])
 def clear_notifications():
+    """Empty this doctor's own list. Patients and colleagues keep theirs."""
     u = current_user()
     if not u or u['role'] != 'medecin':
         return jsonify({"error": "Accès refusé"}), 403
     db = get_db()
-    # Only delete notifications visible to this doctor — mirrors the GET scope.
-    # Never wipes another doctor's notifications.
-    db.execute("""
-        DELETE FROM notifications
-        WHERE medecin_id = ?
-           OR patient_id IN (SELECT id FROM patients WHERE medecin_id = ?)
-           OR (
-               (patient_id IS NULL OR patient_id = '')
-               AND (medecin_id IS NULL OR medecin_id = '')
-               AND from_role != 'admin'
-           )
-    """, (u['id'], u['id']))
+    scope, params = _scope(u)
+    db.execute(
+        "INSERT INTO notification_state (notification_id, user_id, lu, hidden) "
+        f"SELECT n.id, ?, 1, 1 FROM notifications n WHERE {scope} "
+        "ON CONFLICT (notification_id, user_id) DO UPDATE SET lu=1, hidden=1", (u['id'], *params)
+    )
     db.commit()
     return jsonify({"ok": True})

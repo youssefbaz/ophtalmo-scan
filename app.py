@@ -60,6 +60,9 @@ def _init_session_config(app: Flask) -> None:
     idle_minutes = int(os.environ.get('SESSION_IDLE_TIMEOUT', '60'))
     app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=max(idle_minutes, 30))
     app.config['SESSION_IDLE_TIMEOUT']       = idle_minutes
+    # The cookie is sent again only when the activity stamp changes: a background request
+    # can then neither prolong the session nor overwrite a newer stamp.
+    app.config['SESSION_REFRESH_EACH_REQUEST'] = False
     app.config['SESSION_COOKIE_HTTPONLY']    = True
     app.config['SESSION_COOKIE_SAMESITE']    = 'Lax'
 
@@ -88,9 +91,12 @@ def _init_session_config(app: Flask) -> None:
 
 
 def _register_request_guards(app: Flask) -> None:
-    """CSRF JSON-only guard + session idle timeout + activity stamp."""
+    """CSRF JSON-only guard, session idle timeout, patient access guard."""
     from flask import request as _req, session as _sess
     import datetime as _dt
+
+    def _utcnow():
+        return _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
 
     @app.before_request
     def _csrf_json_guard():
@@ -110,26 +116,63 @@ def _register_request_guards(app: Flask) -> None:
             )
             return jsonify({"error": "Requête invalide"}), 400
 
+    # Requests an open page sends by itself (menu counters, live notifications). They must
+    # not keep a session alive, or an unattended screen would never lock.
+    _PASSIVE = {'/api/stream/notifications', '/api/notifications', '/api/rdv', '/api/admin/stats'}
+
+    def _is_passive():
+        return (_req.method == 'GET' and _req.path in _PASSIVE) or _req.headers.get('X-Background') == '1'
+
     @app.before_request
     def _check_session_idle():
+        """End the session after SESSION_IDLE_TIMEOUT minutes without a user action."""
+        if not _sess.get('username'):
+            return
         last = _sess.get('_last_active')
         if not last:
+            # Opened before this check existed: start counting now. The cookie itself
+            # still expires after PERMANENT_SESSION_LIFETIME.
+            _sess['_last_active'] = _utcnow().isoformat()
             return
-        idle = app.config.get('SESSION_IDLE_TIMEOUT', 30)
         try:
-            delta = (_dt.datetime.utcnow() -
-                     _dt.datetime.fromisoformat(last)).total_seconds()
-            if delta > idle * 60:
-                _sess.clear()
-        except Exception:
+            idle = (_utcnow() - _dt.datetime.fromisoformat(last)).total_seconds()
+        except (TypeError, ValueError):
+            idle = float('inf')
+        if idle > app.config['SESSION_IDLE_TIMEOUT'] * 60:
             _sess.clear()
 
     @app.after_request
     def _refresh_session_activity(response):
-        if _sess.get('user_id'):
-            _sess['_last_active'] = _dt.datetime.utcnow().isoformat()
-            _sess.modified = True
+        if _sess.get('username') and _req.endpoint != 'static' and not _is_passive():
+            _sess['_last_active'] = _utcnow().isoformat()
         return response
+
+    @app.before_request
+    def _patient_scope_guard():
+        """Every URL that names a patient is checked here, whatever the route does itself:
+        admins pass, a patient reaches only their own file, a doctor only the patients
+        they own or are linked to."""
+        args = _req.view_args or {}
+        pid  = args.get('pid') or args.get('patient_id')
+        if not pid:
+            return
+        from database import get_db, current_user, medecin_can_access_patient
+        u = current_user()
+        if not u:
+            return jsonify({"error": "Non connecté"}), 401
+        if u['role'] == 'admin' or (u['role'] == 'patient' and u.get('patient_id') == pid):
+            return
+        if u['role'] == 'medecin':
+            db = get_db()
+            if medecin_can_access_patient(db, u['id'], pid):
+                return
+            row = db.execute("SELECT medecin_id FROM patients WHERE id=?", (pid,)).fetchone()
+            if not row:
+                return jsonify({"error": "Patient non trouvé"}), 404
+            # Taking charge of a patient who has no doctor yet is the one exception.
+            if _req.endpoint == 'patients_account.claim_patient' and not row['medecin_id']:
+                return
+        return jsonify({"error": "Accès refusé"}), 403
 
 
 def _register_blueprints(app: Flask) -> None:
@@ -153,12 +196,13 @@ def _register_blueprints(app: Flask) -> None:
     from routes.totp              import bp as totp_bp
     from routes.consent           import bp as consent_bp
     from routes.messages          import bp as messages_bp
+    from routes.portal            import bp as portal_bp
 
     for blueprint in (auth_bp, patients_bp, patients_history_bp, patients_surgery_bp,
                       patients_account_bp, patients_import_bp,
                       rdv_bp, docs_bp, questions_bp, ai_bp, notifs_bp, ordonnances_bp,
                       main_bp, ivt_bp, admin_bp, agenda_bp, stats_bp, totp_bp, consent_bp,
-                      messages_bp):
+                      messages_bp, portal_bp):
         app.register_blueprint(blueprint)
 
 
@@ -218,9 +262,13 @@ def _register_admin_utilities(app: Flask) -> None:
         u = _cu()
         if not u or u['role'] != 'medecin':
             return jsonify({"error": "Accès refusé"}), 403
+        import email_notif
         from email_notif import send_rdv_email_reminders
-        sent = send_rdv_email_reminders(app)
-        return jsonify({"ok": True, "sent": sent, "message": f"{sent} rappel(s) email envoyé(s)"})
+        if not email_notif._smtp_available():
+            return jsonify({"error": "L'envoi d'e-mails n'est pas activé. Aucun rappel n'est parti."}), 503
+        counts = {}
+        sent = send_rdv_email_reminders(app, counts)
+        return jsonify({"ok": True, "sent": sent, "failed": counts.get("failed", 0), "message": f"{sent} rappel(s) email envoyé(s)"})
 
 
 def create_app():

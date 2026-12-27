@@ -1,4 +1,4 @@
-import datetime, logging
+import datetime, logging, secrets
 from functools import wraps
 from flask import g, session, jsonify
 from database.connection import get_db
@@ -7,6 +7,46 @@ logger = logging.getLogger(__name__)
 
 
 # ─── SESSION HELPER ───────────────────────────────────────────────────────────
+# The session lives in a signed cookie, so the server cannot delete it. Two marks let it
+# refuse one anyway: the user's session_version (password changed) and closed_sessions (logout).
+
+def open_session(user_row):
+    """Start a session after a successful login."""
+    session.clear()
+    session.permanent = True
+    session["username"] = user_row["username"]
+    session["sid"]      = secrets.token_hex(16)
+    session["sv"]       = int(user_row["session_version"] or 0)
+
+
+def close_session(db):
+    """Log out: this cookie is refused from now on, even a copy. The caller commits."""
+    sid = session.get("sid")
+    if sid:
+        now = datetime.datetime.now()
+        # A cookie expires on its own long before 30 days, its mark is useless after that.
+        db.execute("DELETE FROM closed_sessions WHERE closed_at < ?",
+                   ((now - datetime.timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S"),))
+        db.execute("DELETE FROM closed_sessions WHERE sid=?", (sid,))
+        db.execute("INSERT INTO closed_sessions (sid, closed_at) VALUES (?,?)",
+                   (sid, now.strftime("%Y-%m-%d %H:%M:%S")))
+    session.clear()
+
+
+def revoke_sessions(db, user_id, keep_current=False):
+    """End every open session of a user, and unused reset links. The caller commits."""
+    db.execute("UPDATE users SET session_version=COALESCE(session_version,0)+1 WHERE id=?", (user_id,))
+    db.execute("DELETE FROM password_resets WHERE user_id=? AND used=0", (user_id,))
+    if keep_current:
+        session["sv"] = int(db.execute("SELECT session_version FROM users WHERE id=?", (user_id,)).fetchone()[0])
+
+
+def _session_refused(db, user):
+    if int(session.get("sv") or 0) != int(user.get("session_version") or 0):
+        return True
+    sid = session.get("sid")
+    return bool(sid) and db.execute("SELECT 1 FROM closed_sessions WHERE sid=?", (sid,)).fetchone() is not None
+
 
 def current_user():
     if "current_user" in g:
@@ -28,6 +68,9 @@ def current_user():
             if str(user['locked_until']) > now:
                 session.clear()
                 user = None
+        if user and _session_refused(get_db(), user):
+            session.clear()
+            user = None
     g.current_user = user
     return g.current_user
 

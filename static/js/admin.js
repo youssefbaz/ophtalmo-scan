@@ -1,891 +1,417 @@
-// ─── ADMIN: PENDING BADGE ─────────────────────────────────────────────────────
-async function _updatePendingBadge() {
-  const stats = await api('/api/admin/stats');
-  const badge = document.getElementById('pendingBadge');
-  if (!badge) return;
-  if (stats && stats.pending > 0) {
-    badge.textContent = stats.pending;
-    badge.style.display = 'inline';
-  } else {
-    badge.style.display = 'none';
-  }
+// ─── ADMINISTRATION ───────────────────────────────────────────────────────────
+// Listes denses, comme la page Patients. Les actions passent par un seul écouteur (data-act),
+// l'identifiant est sur la ligne (data-uid ou data-pid) : jamais de nom dans un onclick.
+
+const _ADM_ROLE = { medecin: 'Médecin', patient: 'Patient', admin: 'Administrateur' };
+const _adm = { users: [], pats: [], medecins: [], role: 'tous', q: '', pq: '', pOnly: false, sort: 'created_at', dir: -1, limit: 100, sel: new Set(), sec: '' };
+
+const _admName = u => `${u.prenom || ''} ${u.nom || ''}`.trim() || u.username || u.id;
+const _admNameHTML = u => u.nom || u.prenom ? `<strong>${escH(u.nom)}</strong> ${escH(u.prenom)}` : escH(u.username || u.id);
+function _admHead(title, meta = '', actions = '') {
+  return `<header class="page-head"><div class="page-head-row"><div class="page-head-text"><h1 class="page-title">${title}</h1>${meta ? `<p class="page-meta">${meta}</p>` : ''}</div>${actions ? `<div class="page-actions">${actions}</div>` : ''}</div></header>`;
+}
+function _admError() {
+  return `<div class="empty"><h2 class="empty-title">La liste n'a pas pu être chargée</h2><p class="empty-text">Vérifiez votre connexion, puis réessayez.</p><button type="button" class="btn" onclick="showView(currentView)">${icon('refresh', 15)}Réessayer</button></div>`;
+}
+/** Verrouillé après trop d'échecs : le serveur écrit une heure locale « AAAA-MM-JJ HH:MM:SS ». */
+function _admLocked(u) {
+  const n = new Date();
+  return !!u.locked_until && u.locked_until > `${todayISO(n)} ${n.toTimeString().slice(0, 8)}`;
+}
+function _admStatus(u) {
+  if (_admLocked(u)) return `<span class="status status-alert">Verrouillé jusqu'à ${escH(u.locked_until.slice(11, 16))}</span>`;
+  const [cls, label] = { active: ['ok', 'Actif'], pending: ['warn', 'En attente'], inactive: ['off', 'Désactivé'], rejected: ['off', 'Refusé'] }[u.status || 'active'] || ['off', u.status];
+  return `<span class="status status-${cls}">${escH(label)}</span>`;
 }
 
-// ─── ADMIN: DASHBOARD ─────────────────────────────────────────────────────────
+// ── Accueil ──
 async function renderAdminDashboard(c) {
-  c.innerHTML = '<div style="color:var(--text3);padding:40px;text-align:center">Chargement…</div>';
-  const [stats, smtp] = await Promise.all([api('/api/admin/stats'), api('/api/admin/smtp-status')]);
+  const [stats, smtp, pending, events, users] = await Promise.all([api('/api/admin/stats'), api('/api/admin/smtp-status'), api('/api/admin/users/pending'), api('/api/admin/security-events?limit=40'), api('/api/admin/users')]);
+  if (!stats || stats.error) { c.innerHTML = _admHead('Administration') + _admError(); return; }
+  const wait = Array.isArray(pending) ? pending : [], ev = Array.isArray(events) ? events : [];
+  const s = n => n > 1 ? 's' : '';
+  c.classList.add('adm-home');
+  const recent = (Array.isArray(users) ? users : []).filter(u => u.status !== 'pending').slice(0, 5);   // déjà du plus récent au plus ancien
   c.innerHTML = `
-    <div class="welcome-banner">
-      <div class="welcome-avatar">🛡</div>
-      <div>
-        <div class="welcome-name">Administration — OphtalmoScan</div>
-        <div class="welcome-sub">Gestion des comptes et des accès</div>
-      </div>
+    ${_admHead('Administration', `${stats.medecins} médecin${s(stats.medecins)} actif${s(stats.medecins)}, ${stats.patients} compte${s(stats.patients)} patient, ${stats.inactive} compte${s(stats.inactive)} désactivé${s(stats.inactive)}.`)}
+    <div class="split"><div class="split-main">
+      <section class="section"><div class="section-head"><h2 class="section-title">Comptes à valider</h2>${wait.length ? `<button type="button" class="btn btn-sm" onclick="showView('admin-pending')">Voir tout</button>` : ''}</div>
+        ${wait.length ? _admPendingTable(wait.slice(0, 5)) : '<p class="muted">Aucune demande en attente.</p>'}</section>
+      ${recent.length ? `<section class="section"><div class="section-head"><h2 class="section-title">Derniers comptes créés</h2><button type="button" class="btn btn-sm" onclick="showView('admin-users')">Voir tout</button></div>
+        <ul class="list">${recent.map(u => `<li class="list-row"><div class="list-main"><div>${_admNameHTML(u)}</div><div class="list-sub">${escH(_ADM_ROLE[u.role] || u.role)}, ${escH(u.username)}</div></div><div class="list-end muted">${fmtDate(u.created_at)}</div></li>`).join('')}</ul></section>` : ''}
+      <section class="section"><div class="section-head"><h2 class="section-title">Derniers événements de sécurité</h2>${ev.length ? `<button type="button" class="btn btn-sm" onclick="showView('admin-security')">Voir tout</button>` : ''}</div>
+        ${ev.length ? _admEventsTable(ev, true, 6) : '<p class="muted">Rien à signaler.</p>'}</section>
     </div>
-    <div class="grid-4" style="margin-bottom:28px">
-      <div class="stat-card amber" style="cursor:pointer" onclick="showView('admin-pending')">
-        <div class="stat-label">En attente</div>
-        <div class="stat-value">${stats.pending}</div>
-      </div>
-      <div class="stat-card teal" style="cursor:pointer" onclick="showView('admin-users')">
-        <div class="stat-label">Médecins actifs</div>
-        <div class="stat-value">${stats.medecins}</div>
-      </div>
-      <div class="stat-card blue">
-        <div class="stat-label">Patients</div>
-        <div class="stat-value">${stats.patients}</div>
-      </div>
-      <div class="stat-card red">
-        <div class="stat-label">Désactivés</div>
-        <div class="stat-value">${stats.inactive}</div>
-      </div>
-    </div>
-    ${stats.pending > 0 ? `
-    <div style="background:var(--amber-dim);border:1px solid var(--amber);border-radius:var(--radius);padding:16px 20px;display:flex;align-items:center;justify-content:space-between;margin-bottom:20px">
-      <div>
-        <div style="font-weight:600;color:var(--amber);margin-bottom:2px">⏳ ${stats.pending} compte${stats.pending>1?'s':''} en attente de validation</div>
-        <div style="font-size:13px;color:var(--text2)">Des médecins ont fait une demande de création de compte.</div>
-      </div>
-      <button class="btn btn-primary btn-sm" onclick="showView('admin-pending')">Voir les demandes</button>
-    </div>` : ''}
-    <div class="section-title" style="margin-bottom:14px">Actions rapides</div>
-    <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px">
-      <button class="btn btn-primary" onclick="showView('admin-pending')">⏳ Valider des comptes</button>
-      <button class="btn btn-ghost" onclick="showView('admin-users')">👥 Gérer les utilisateurs</button>
-      <button class="btn btn-ghost" onclick="showView('admin-create-medecin')">🩺 Créer un médecin</button>
-      <button class="btn btn-ghost" onclick="showView('admin-create-patient')">🧑 Créer un patient</button>
-    </div>
-    <div class="section-title" style="margin-bottom:14px">Configuration email (SMTP)</div>
-    <div class="card" style="padding:18px 20px;margin-bottom:0">
-      <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
-        <div style="font-size:22px">${smtp.configured ? '✅' : '❌'}</div>
-        <div style="flex:1">
-          <div style="font-weight:600;margin-bottom:4px">
-            ${smtp.configured ? 'SMTP configuré' : 'SMTP non configuré'}
-          </div>
-          ${smtp.configured ? `
-          <div style="font-size:12px;color:var(--text2);display:flex;flex-wrap:wrap;gap:12px">
-            <span>Serveur : <strong>${smtp.host}:${smtp.port}</strong></span>
-            <span>Compte : <strong>${smtp.user}</strong></span>
-            <span>Expéditeur : <strong>${smtp.from}</strong></span>
-          </div>` : `
-          <div style="font-size:12px;color:var(--text2)">
-            Définissez SMTP_HOST, SMTP_USER et SMTP_PASSWORD dans le fichier <code>.env</code>.
-          </div>`}
-        </div>
-        ${smtp.configured ? `
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <input class="form-input" id="smtpTestTo" placeholder="email de test..." style="width:200px;padding:6px 10px;font-size:13px">
-          <button class="btn btn-ghost btn-sm" onclick="adminTestSmtp()">Envoyer test</button>
-        </div>` : ''}
-      </div>
-      <div id="smtpTestMsg" style="margin-top:10px"></div>
-    </div>`;
+    <aside class="split-side">
+      <section class="section"><h2 class="section-title">E-mail (SMTP)</h2>
+        ${smtp?.configured ? `
+        <p><span class="status status-ok">Configuré</span></p>
+        <dl class="dl spaced"><div><dt>Serveur</dt><dd>${escH(smtp.host)}, port ${escH(smtp.port)}</dd></div><div><dt>Compte</dt><dd>${escH(smtp.user)}</dd></div><div><dt>Expéditeur</dt><dd>${escH(smtp.from)}</dd></div></dl>
+        <form class="spaced" onsubmit="adminTestSmtp();return false" novalidate><div class="field" id="smtpField"><label class="field-label" for="smtpTestTo">Envoyer un e-mail de test à</label><input class="input" type="email" id="smtpTestTo" value="${escA(USER.email || '')}"><p class="field-error">${icon('alert', 14)}Entrez une adresse e-mail valide.</p></div><button type="submit" class="btn" id="smtpBtn">Envoyer le test</button></form><div id="smtpTestMsg" class="auth-msg spaced" role="status" hidden></div>`
+        : `<p><span class="status status-warn">Non configuré</span></p><p class="muted spaced">Aucun e-mail ne part : ni rappels, ni invitations, ni mots de passe oubliés. Définissez SMTP_HOST, SMTP_USER et SMTP_PASSWORD dans le fichier .env du serveur.</p>`}
+      </section>
+      <section class="section"><h2 class="section-title">Créer un compte</h2><div class="btn-group"><button type="button" class="btn" onclick="showView('admin-create-medecin')">Médecin</button><button type="button" class="btn" onclick="showView('admin-create-patient')">Patient</button></div></section>
+    </aside></div>`;
 }
-
 async function adminTestSmtp() {
-  const to    = document.getElementById('smtpTestTo')?.value.trim();
-  const msgEl = document.getElementById('smtpTestMsg');
-  if (!to || !to.includes('@')) {
-    msgEl.innerHTML = '<div class="auth-msg auth-msg-error">Entrez une adresse email valide.</div>'; return;
-  }
-  msgEl.innerHTML = '<div style="color:var(--text3);font-size:13px">Envoi en cours…</div>';
-  const res = await api('/api/admin/test-email', 'POST', {to});
-  if (res.ok) {
-    msgEl.innerHTML = `<div class="auth-msg auth-msg-success">${res.message}</div>`;
-  } else {
-    msgEl.innerHTML = `<div class="auth-msg auth-msg-error">${res.error || 'Erreur inconnue'}</div>`;
-  }
+  const to = _byId('smtpTestTo').value.trim(), bad = !/^\S+@\S+\.\S+$/.test(to), btn = _byId('smtpBtn');
+  _byId('smtpField').classList.toggle('has-error', bad);
+  if (bad || btn.getAttribute('aria-busy') === 'true') return;
+  btn.setAttribute('aria-busy', 'true');
+  const res = await api('/api/admin/test-email', 'POST', { to });
+  btn.removeAttribute('aria-busy');
+  _authMsg('smtpTestMsg', res.ok ? 'success' : 'error', res.ok ? `E-mail envoyé à ${to}` : `L'envoi a échoué. ${res.error || ''}`);
 }
 
-// ─── ADMIN: PENDING ACCOUNTS ──────────────────────────────────────────────────
+// ── Comptes en attente ──
+function _admPendingTable(rows) {
+  return `<div class="table-wrap"><table class="table table-stack table-plain adm-table"><thead><tr><th scope="col">Nom</th><th scope="col">E-mail</th><th scope="col" class="col-wide">Établissement</th><th scope="col">Demande du</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>
+    ${rows.map(u => `<tr data-uid="${escA(u.id)}"><td data-label="Nom" class="wrap adm-name"><div>${_admNameHTML(u)}</div><div class="cell-sub">${escH(_ADM_ROLE[u.role] || u.role)}, ${escH(u.username)}</div></td><td data-label="E-mail">${u.email ? `<span class="adm-mail" title="${escA(u.email)}">${escH(u.email)}</span>` : _none}</td><td data-label="Établissement" class="wrap col-wide">${escH(u.organisation) || _none}</td><td class="num" data-label="Demande du">${fmtDate(u.created_at) || _none}</td>
+      <td class="cell-actions"><div class="btn-group"><button type="button" class="btn btn-sm" data-act="validate">Valider</button><button type="button" class="btn btn-sm btn-danger" data-act="deactivate">Refuser</button><button type="button" class="btn btn-sm btn-quiet" data-act="edit">Modifier</button></div></td></tr>`).join('')}</tbody></table></div>`;
+}
 async function renderAdminPending(c) {
-  c.innerHTML = '<div style="color:var(--text3);padding:40px;text-align:center">Chargement…</div>';
   const users = await api('/api/admin/users/pending');
-  if (!Array.isArray(users)) {
-    const msg = (users && users.error) || 'Impossible de charger les comptes en attente.';
-    c.innerHTML = `<div style="color:var(--red);padding:40px;text-align:center">⚠ ${escH(msg)}</div>`;
-    return;
-  }
-  if (users.length === 0) {
-    c.innerHTML = `
-      <div style="text-align:center;padding:60px 20px">
-        <div style="font-size:48px;margin-bottom:12px">✅</div>
-        <div style="font-size:18px;color:var(--text);margin-bottom:8px">Aucun compte en attente</div>
-        <div style="color:var(--text3);font-size:14px">Toutes les demandes ont été traitées.</div>
-      </div>`;
-    return;
-  }
-  c.innerHTML = `
-    <div id="pendingList">
-      ${users.map(u => _renderAdminUserCard(u, true)).join('')}
-    </div>`;
+  const head = _admHead('Comptes en attente', "Vérifiez l'identité du médecin avant de valider : il aura accès à des dossiers.");
+  if (!Array.isArray(users)) { c.innerHTML = head + _admError(); return; }
+  _adm.users = users;
+  c.innerHTML = head + (users.length ? _admPendingTable(users) : '<div class="empty"><h2 class="empty-title">Aucun compte en attente</h2><p class="empty-text">Les nouvelles demandes de médecins arrivent ici.</p></div>');
 }
 
-function _renderAdminUserCard(u, withActions) {
-  const statusColor = {active:'badge-teal',pending:'badge-amber',inactive:'badge-red'}[u.status] || 'badge-amber';
-  const isChecked = (window._selAdminUsers || []).some(s => s.id === u.id) ? 'checked' : '';
-  const nowSql    = new Date().toISOString().slice(0,19).replace('T',' ');
-  const isLocked  = !!u.locked_until && u.locked_until > nowSql;
-  return `
-    <div class="card" style="margin-bottom:14px;padding:18px 20px;transition:border-color .15s${isChecked?';border-color:var(--teal)':''}" id="userCard_${u.id}">
-      <div style="display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap">
-        <div style="display:flex;flex-direction:column;align-items:center;gap:8px;flex-shrink:0">
-          <input type="checkbox" id="userCheck_${u.id}" class="user-check" ${isChecked}
-                 style="width:16px;height:16px;accent-color:var(--teal);cursor:pointer"
-                 onclick="toggleAdminUserSelection('${u.id}','${(u.prenom||'').replace(/'/g,"\\'")} ${(u.nom||'').replace(/'/g,"\\'")}')">
-          <div style="width:44px;height:44px;border-radius:50%;background:var(--teal-dim);border:2px solid var(--teal);display:flex;align-items:center;justify-content:center;font-size:20px">
-            ${u.role === 'medecin' ? '🩺' : '👤'}
-          </div>
-        </div>
-        <div style="flex:1;min-width:200px">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
-            <strong style="font-size:15px">${u.prenom || ''} ${u.nom || ''}</strong>
-            <span class="badge ${statusColor}">${u.status}</span>
-            <span class="badge badge-teal" style="background:var(--teal-dim);color:var(--teal2)">${u.role}</span>
-            ${isLocked ? `<span class="badge" style="background:var(--red-dim);color:var(--red);border:1px solid var(--red)" title="Verrouillé jusqu'à ${u.locked_until}">🔒 Verrouillé</span>` : ''}
-          </div>
-          <div style="font-size:13px;color:var(--text2);display:flex;flex-wrap:wrap;gap:12px">
-            <span>👤 ${u.username}</span>
-            ${u.role === 'medecin' && u.medecin_code ? `<span style="background:var(--teal-dim);color:var(--teal2);padding:1px 7px;border-radius:6px;font-weight:600">${u.medecin_code}</span>` : ''}
-            ${u.email ? `<span>✉️ ${u.email}</span>` : ''}
-            ${u.organisation ? `<span>🏥 ${u.organisation}</span>` : ''}
-            ${u.date_naissance ? `<span>🎂 ${u.date_naissance}</span>` : ''}
-          </div>
-          <div style="font-size:11px;color:var(--text3);margin-top:4px">Créé le ${u.created_at ? u.created_at.slice(0,10) : '—'}</div>
-        </div>
-        <div style="display:flex;gap:8px;flex-shrink:0;align-items:center;flex-wrap:wrap">
-          ${withActions ? `
-            <button class="btn btn-primary btn-sm" onclick="adminValidate('${u.id}')">✅ Valider</button>
-            <button class="btn btn-sm" style="background:var(--red-dim);color:var(--red);border-color:var(--red)" onclick="adminDeactivate('${u.id}','${u.prenom} ${u.nom}')">🔒 Désactiver</button>
-          ` : `
-            ${u.status === 'pending' ? `<button class="btn btn-primary btn-sm" onclick="adminValidate('${u.id}')">✅ Valider</button>` : ''}
-            ${isLocked ? `<button class="btn btn-primary btn-sm" onclick="adminUnlock('${u.id}','${(u.prenom||'').replace(/'/g,"\\'")} ${(u.nom||'').replace(/'/g,"\\'")}')">🔓 Déverrouiller</button>` : ''}
-            ${u.status === 'active' ? `<button class="btn btn-sm" style="background:var(--red-dim);color:var(--red);border-color:var(--red)" onclick="adminDeactivate('${u.id}','${u.prenom} ${u.nom}')">🔒 Désactiver</button>` : ''}
-            ${u.status !== 'active' ? `<button class="btn btn-ghost btn-sm" onclick="adminActivate('${u.id}')">🔓 Activer</button>` : ''}
-          `}
-          <button class="btn btn-ghost btn-sm" onclick="adminOpenEditUser('${u.id}')">✏️ Modifier</button>
-        </div>
-      </div>
-    </div>`;
+// ── Utilisateurs ──
+async function renderAdminUsers(c) {
+  const users = await api('/api/admin/users');
+  const head = _admHead('Utilisateurs', '', `<button type="button" class="btn" onclick="showView('admin-create-patient')">Créer un patient</button><button type="button" class="btn btn-primary" onclick="showView('admin-create-medecin')">${icon('plus', 15)}Créer un médecin</button>`);
+  if (!Array.isArray(users)) { c.innerHTML = head + _admError(); return; }
+  _adm.users = users;
+  const ids = new Set(users.map(u => u.id));
+  _adm.sel = new Set([..._adm.sel].filter(id => ids.has(id)));
+  const n = r => users.filter(u => r === 'tous' || u.role === r).length;
+  c.innerHTML = `${head}
+    <div class="toolbar">
+      <label class="search">${icon('search', 15)}<span class="sr-only">Rechercher un utilisateur</span><input class="input" type="search" id="adminUserSearch" placeholder="Nom, identifiant ou e-mail" autocomplete="off" value="${escA(_adm.q)}" oninput="_adm.q=this.value;_adm.limit=100;_drawAdminUsers()"></label>
+      <div class="seg" role="group" aria-label="Filtrer par rôle">${[['tous', 'Tous'], ['medecin', 'Médecins'], ['patient', 'Patients']].map(([r, l]) => `<button type="button" data-role-filter="${r}" onclick="filterAdminUsers('${r}')">${l} ${n(r)}</button>`).join('')}</div>
+    </div>
+    <div class="bulk-bar" id="adminUserActionBar" hidden><strong id="adminSelLabel" aria-live="polite"></strong><button type="button" class="btn btn-sm" id="adminSelEdit" onclick="adminOpenEditUser([..._adm.sel][0])">Modifier</button><button type="button" class="btn btn-sm btn-danger" onclick="adminDeleteSelected()">Supprimer</button><button type="button" class="btn btn-sm btn-quiet" onclick="_adm.sel.clear();_admSel()">Annuler la sélection</button></div>
+    <div id="adminUserList"></div>`;
+  _drawAdminUsers();
 }
-
-async function adminValidate(uid) {
-  const res = await api(`/api/admin/users/${uid}/validate`, 'POST');
-  if (res.ok) { _updatePendingBadge(); showView(currentView); }
-  else alert(res.error || 'Erreur');
+function filterAdminUsers(role) { _adm.role = role; _adm.limit = 100; _drawAdminUsers(); }
+function _admVisible() {
+  const words = _norm(_adm.q).split(' ').filter(Boolean);
+  const key = { nom: u => _norm(`${u.nom} ${u.prenom}`), role: u => u.role, status: u => _admLocked(u) ? '0' : { pending: '1', active: '2' }[u.status] || '3', created_at: u => u.created_at || '' }[_adm.sort];
+  return _adm.users.filter(u => (_adm.role === 'tous' || u.role === _adm.role) && words.every(w => _norm(`${u.nom} ${u.prenom} ${u.username} ${u.email || ''} ${u.organisation || ''} ${u.medecin_code || ''}`).includes(w)))
+    .sort((a, b) => key(a).localeCompare(key(b)) * _adm.dir);
 }
-
-async function adminDeactivate(uid, name) {
-  if (!confirm(`Désactiver le compte de ${name} ?`)) return;
-  const res = await api(`/api/admin/users/${uid}/deactivate`, 'POST');
-  if (res.ok) { _updatePendingBadge(); showView(currentView); }
-  else alert(res.error || 'Erreur');
+function _admSort(col) {
+  if (_adm.sort === col) _adm.dir *= -1; else { _adm.sort = col; _adm.dir = col === 'created_at' ? -1 : 1; }
+  _drawAdminUsers();
+  document.querySelector(`#adminUserList [data-sort="${col}"]`)?.focus();
 }
-
-async function adminUnlock(uid, name) {
-  if (!confirm(`Déverrouiller le compte de ${name} maintenant ?`)) return;
-  const res = await api(`/api/admin/users/${uid}/unlock`, 'POST');
-  if (res.ok) { showView(currentView); }
-  else alert(res.error || 'Erreur');
+function _drawAdminUsers() {
+  document.querySelectorAll('[data-role-filter]').forEach(b => b.setAttribute('aria-pressed', b.dataset.roleFilter === _adm.role));
+  const box = _byId('adminUserList'), list = _admVisible();
+  if (!list.length) { box.innerHTML = `<div class="empty"><h2 class="empty-title">Aucun utilisateur trouvé</h2><p class="empty-text">Essayez un autre nom, ou un autre filtre.</p></div>`; _admSel(); return; }
+  const th = (col, label, cls = '') => `<th scope="col" class="${cls}"${_adm.sort === col ? ` aria-sort="${_adm.dir > 0 ? 'ascending' : 'descending'}"` : ''}><button type="button" class="th-sort" data-sort="${col}" onclick="_admSort('${col}')">${label}${icon('chevron-down', 13)}</button></th>`;
+  box.innerHTML = `<div class="table-wrap"><table class="table table-stack adm-table adm-rows"><thead><tr><th scope="col" class="adm-check"><label><span class="sr-only">Tout sélectionner</span><input type="checkbox" id="admAll"></label></th>${th('nom', 'Nom')}<th scope="col">Identifiant</th>${th('role', 'Rôle')}<th scope="col" class="col-wide">E-mail</th>${th('created_at', 'Créé le', 'col-wide')}${th('status', 'Statut')}<th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>
+    ${list.slice(0, _adm.limit).map(_admUserRow).join('')}</tbody></table></div>
+    ${list.length > _adm.limit ? `<div class="toolbar pt-more"><button type="button" class="btn" onclick="_adm.limit+=200;_drawAdminUsers()">Afficher plus</button><span class="muted">${_adm.limit} sur ${list.length}</span></div>` : ''}`;
+  _admSel();
 }
+function _admUserRow(u) {
+  const locked = _admLocked(u), off = u.status !== 'active' && u.status !== 'pending';
+  return `<tr data-uid="${escA(u.id)}"><td class="adm-check"><label><span class="sr-only">Sélectionner ${escH(_admName(u))}</span><input type="checkbox" class="adm-sel"></label></td>
+    <td data-label="Nom" class="wrap adm-name"><div><button type="button" class="row-open" data-act="edit">${_admNameHTML(u)}</button>${u.organisation ? `<div class="cell-sub">${escH(u.organisation)}</div>` : ''}</div></td>
+    <td data-label="Identifiant" class="wrap adm-sub">${escH(u.username)}<span class="adm-m">, ${escH(_ADM_ROLE[u.role] || u.role)}</span></td>
+    <td data-label="Rôle" class="adm-x"><span>${escH(_ADM_ROLE[u.role] || u.role)}${u.medecin_code ? ` <span class="muted">${escH(u.medecin_code)}</span>` : ''}</span></td>
+    <td data-label="E-mail" class="col-wide">${u.email ? `<span class="adm-mail" title="${escA(u.email)}">${escH(u.email)}</span>` : _none}</td><td class="num col-wide" data-label="Créé le">${fmtDate(u.created_at) || _none}</td><td data-label="Statut" class="adm-state">${_admStatus(u)}</td>
+    <td class="cell-actions"><div class="btn-group">${locked ? '<button type="button" class="btn btn-sm" data-act="unlock">Déverrouiller</button>' : u.status === 'pending' ? '<button type="button" class="btn btn-sm" data-act="validate">Valider</button>' : off ? '<button type="button" class="btn btn-sm" data-act="activate">Réactiver</button>' : ''}
+      <details class="menu"><summary class="btn btn-sm btn-icon" aria-label="Autres actions pour ${escA(_admName(u))}">${icon('dots', 14)}</summary><div class="menu-list"><button type="button" class="menu-item" data-act="edit">${icon('edit')}Modifier</button>${u.status === 'active' ? `<button type="button" class="menu-item" data-act="deactivate">${icon('lock')}Désactiver</button>` : ''}<hr><button type="button" class="menu-item danger" data-act="delete">${icon('trash')}Supprimer</button></div></details></div></td></tr>`;
+}
+function _admSel() {
+  const bar = _byId('adminUserActionBar');
+  if (!bar) return;
+  document.querySelectorAll('#adminUserList tr[data-uid]').forEach(tr => { const on = _adm.sel.has(tr.dataset.uid); tr.setAttribute('aria-selected', on); tr.querySelector('.adm-sel').checked = on; });
+  const n = _adm.sel.size, one = n === 1 && _adm.users.find(u => _adm.sel.has(u.id));
+  bar.hidden = !n;
+  _byId('adminSelLabel').textContent = one ? _admName(one) : `${n} comptes sélectionnés`;
+  _byId('adminSelEdit').hidden = n !== 1;
+  const all = _byId('admAll'), vis = _admVisible(), k = vis.filter(u => _adm.sel.has(u.id)).length;
+  if (all) { all.checked = k > 0 && k === vis.length; all.indeterminate = k > 0 && k < vis.length; }
+}
+document.addEventListener('change', e => {
+  if (e.target.classList.contains('adm-sel')) { const id = e.target.closest('tr').dataset.uid; if (e.target.checked) _adm.sel.add(id); else _adm.sel.delete(id); _admSel(); }
+  if (e.target.id === 'admAll') { _admVisible().forEach(u => e.target.checked ? _adm.sel.add(u.id) : _adm.sel.delete(u.id)); _admSel(); }
+});
+document.addEventListener('click', async e => {
+  const b = e.target.closest('.adm-table [data-act]');
+  if (!b) return;
+  const { uid, pid } = b.closest('tr').dataset;
+  const fn = uid ? { validate: adminValidate, deactivate: adminDeactivate, activate: adminActivate, unlock: adminUnlock, edit: adminOpenEditUser, delete: adminDeleteUser }
+    : { 'edit-patient': adminEditPatient, 'delete-patient': adminDeletePatientRecord, 'restore-patient': adminRestorePatient };
+  if (b.getAttribute('aria-busy') === 'true') return;
+  b.setAttribute('aria-busy', 'true');
+  try { await fn[b.dataset.act](uid || pid); } finally { b.removeAttribute('aria-busy'); }
+});
 
-async function adminActivate(uid) {
-  const res = await api(`/api/admin/users/${uid}/activate`, 'POST');
-  if (res.ok) { _updatePendingBadge(); showView(currentView); }
-  else alert(res.error || 'Erreur');
+async function _admUserName(uid) {
+  const u = _adm.users.find(x => x.id === uid) || await api(`/api/admin/users/${uid}`);
+  return _admName(u);
+}
+async function _admAct(uid, action, done) {
+  const res = await api(`/api/admin/users/${uid}/${action}`, 'POST');
+  if (!res.ok) { toast(res.error || "L'action n'a pas abouti.", 'error'); return; }
+  toast(done);
+  showView(currentView);
+}
+async function adminValidate(uid) { await _admAct(uid, 'validate', `${await _admUserName(uid)} peut maintenant se connecter`); }
+async function adminActivate(uid) { await _admAct(uid, 'activate', `Compte de ${await _admUserName(uid)} réactivé`); }
+async function adminDeactivate(uid) {
+  const name = await _admUserName(uid);
+  if (!await confirmDialog({ title: 'Désactiver ce compte ?', body: `${name} ne pourra plus se connecter. Vous pourrez réactiver le compte plus tard.`, confirmLabel: 'Désactiver', danger: true })) return;
+  await _admAct(uid, 'deactivate', `Compte de ${name} désactivé`);
+}
+async function adminUnlock(uid) {
+  const name = await _admUserName(uid);
+  if (!await confirmDialog({ title: 'Déverrouiller ce compte ?', body: `Le compte de ${name} est bloqué après plusieurs mots de passe faux. Vérifiez que c'est bien cette personne qui vous le demande.`, confirmLabel: 'Déverrouiller' })) return;
+  await _admAct(uid, 'unlock', `Compte de ${name} déverrouillé`);
 }
 
 async function adminOpenEditUser(uid) {
-  const content = document.getElementById('modalAdminEditUserContent');
-  content.innerHTML = '<div style="color:var(--text3);padding:30px;text-align:center">Chargement…</div>';
+  const live = navToken('adm-dialog'), u = await api(`/api/admin/users/${uid}`);
+  if (!live()) return;
+  if (!u?.id) { toast(u?.error || 'Compte introuvable', 'error'); return; }
+  const f = (id, label, v, attrs = '') => `<div class="field"><label class="field-label" for="${id}">${label}</label><input class="input" id="${id}" value="${escA(v)}" ${attrs}></div>`;
+  _byId('modalAdminEditUserContent').innerHTML = `
+    <p class="help-lead muted">${escH(_ADM_ROLE[u.role] || u.role)}, identifiant ${escH(u.username)}${u.medecin_code ? `, code ${escH(u.medecin_code)}` : ''}</p>
+    <input type="hidden" id="adminEditUid" value="${escA(u.id)}">
+    <div class="field-grid">${f('adminEditPrenom', 'Prénom', u.prenom)}${f('adminEditNom', 'Nom', u.nom)}</div>
+    ${f('adminEditEmail', 'E-mail', u.email, 'type="email"')}
+    ${u.role === 'medecin' ? f('adminEditOrg', 'Établissement', u.organisation) : f('adminEditDdn', 'Date de naissance', u.date_naissance, 'type="date"')}
+    <div class="field"><label class="field-label" for="adminEditStatus">Statut</label><select class="input" id="adminEditStatus">${[['active', 'Actif'], ['inactive', 'Désactivé'], ['pending', 'En attente']].map(([v, l]) => `<option value="${v}"${u.status === v ? ' selected' : ''}>${l}</option>`).join('')}</select></div>
+    ${_setMsg('adminEditMsg')}
+    <div class="danger-zone"><h3 class="section-title">Mot de passe</h3>
+      <div class="inline-form"><div class="field"><label class="field-label" for="adminEditNewPw">Nouveau mot de passe</label><input class="input" id="adminEditNewPw" type="password" autocomplete="new-password" data-pw-rules="adminPwHint"></div><button type="button" class="btn" onclick="adminResetUserPassword()">Remplacer</button></div><p class="field-hint" id="adminPwHint"></p>${_setMsg('adminEditPwMsg')}</div>
+    <div class="danger-zone"><button type="button" class="btn btn-danger" onclick="adminDeleteUser('${escA(u.id)}')">Supprimer ce compte</button></div>
+    <div class="modal-footer"><button type="button" class="btn" onclick="requestCloseModal('modalAdminEditUser')">Annuler</button><button type="button" class="btn btn-primary" onclick="adminSaveEditUser()">Enregistrer</button></div>`;
+  initPasswordToggles();
   openModal('modalAdminEditUser');
-
-  const u = await api(`/api/admin/users/${uid}`);
-  if (u.error) {
-    content.innerHTML = `<div style="color:var(--red);padding:20px">${u.error}</div>`;
-    return;
-  }
-
-  const isMedecin = u.role === 'medecin';
-  const esc = v => (v || '').replace(/"/g, '&quot;').replace(/</g, '&lt;');
-  content.innerHTML = `
-    <div id="adminEditMsg" style="margin-bottom:10px"></div>
-    <input type="hidden" id="adminEditUid" value="${esc(u.id)}">
-    <div style="display:flex;gap:12px">
-      <div class="form-group" style="flex:1">
-        <label class="form-label">Nom *</label>
-        <input class="form-input" id="adminEditNom" value="${esc(u.nom)}">
-      </div>
-      <div class="form-group" style="flex:1">
-        <label class="form-label">Prénom *</label>
-        <input class="form-input" id="adminEditPrenom" value="${esc(u.prenom)}">
-      </div>
-    </div>
-    <div class="form-group">
-      <label class="form-label">Email</label>
-      <input class="form-input" id="adminEditEmail" type="email" value="${esc(u.email)}">
-    </div>
-    ${isMedecin ? `
-    <div class="form-group">
-      <label class="form-label">Organisation / Clinique</label>
-      <input class="form-input" id="adminEditOrg" value="${esc(u.organisation)}">
-    </div>` : `
-    <div class="form-group">
-      <label class="form-label">Date de naissance</label>
-      <input class="form-input" id="adminEditDdn" type="date" value="${esc(u.date_naissance)}">
-    </div>`}
-    <div class="form-group">
-      <label class="form-label">Statut</label>
-      <select class="form-input" id="adminEditStatus">
-        <option value="active"   ${u.status==='active'   ?'selected':''}>Actif</option>
-        <option value="inactive" ${u.status==='inactive' ?'selected':''}>Inactif (désactivé)</option>
-        <option value="pending"  ${u.status==='pending'  ?'selected':''}>En attente</option>
-      </select>
-    </div>
-    <div style="display:flex;gap:10px;margin-top:18px">
-      <button class="btn btn-primary" onclick="adminSaveEditUser()">💾 Enregistrer</button>
-      <button class="btn btn-ghost" onclick="closeModal('modalAdminEditUser')">Annuler</button>
-    </div>
-    <hr style="border-color:var(--border);margin:22px 0">
-    <div style="font-size:13px;font-weight:600;color:var(--text2);margin-bottom:10px">🔑 Réinitialiser le mot de passe</div>
-    <div style="display:flex;gap:10px;align-items:flex-end">
-      <div class="form-group" style="flex:1;margin-bottom:0">
-        <label class="form-label">Nouveau mot de passe (12+ car., maj, chiffre, spécial)</label>
-        <input class="form-input" id="adminEditNewPw" type="password" placeholder="Nouveau mot de passe" autocomplete="new-password">
-      </div>
-      <button class="btn btn-ghost btn-sm" style="flex-shrink:0;margin-bottom:1px" onclick="adminResetUserPassword()">Appliquer</button>
-    </div>
-    <div id="adminEditPwMsg" style="margin-top:6px;font-size:12px"></div>
-    <hr style="border-color:var(--border);margin:22px 0">
-    <div style="font-size:13px;font-weight:600;color:var(--red);margin-bottom:10px">⚠️ Zone de danger</div>
-    <button class="btn btn-sm" style="background:var(--red-dim);color:var(--red);border-color:var(--red)"
-            onclick="adminDeleteUser('${esc(u.id)}','${esc(u.prenom)} ${esc(u.nom)}')">
-      🗑️ Supprimer ce compte
-    </button>
-  `;
 }
-
 async function adminSaveEditUser() {
-  const uid    = document.getElementById('adminEditUid').value;
-  const nom    = document.getElementById('adminEditNom').value.trim();
-  const prenom = document.getElementById('adminEditPrenom').value.trim();
-  const email  = document.getElementById('adminEditEmail').value.trim();
-  const status = document.getElementById('adminEditStatus').value;
-  const org    = document.getElementById('adminEditOrg')?.value.trim() || '';
-  const ddn    = document.getElementById('adminEditDdn')?.value.trim() || '';
-  const msgEl  = document.getElementById('adminEditMsg');
-
-  if (!nom || !prenom) {
-    msgEl.innerHTML = '<span style="color:var(--red)">Nom et prénom requis.</span>';
-    return;
-  }
-  const res = await api(`/api/admin/users/${uid}`, 'PUT', {
-    nom, prenom, email, status, organisation: org, date_naissance: ddn
-  });
-  if (res.ok) {
-    msgEl.innerHTML = '<span style="color:var(--teal2)">✅ Modifications enregistrées.</span>';
-    _updatePendingBadge();
-    setTimeout(() => { closeModal('modalAdminEditUser'); showView(currentView); }, 800);
-  } else {
-    msgEl.innerHTML = `<span style="color:var(--red)">${res.error || 'Erreur'}</span>`;
-  }
+  const v = id => _byId(id)?.value.trim() || '';
+  if (!v('adminEditNom') || !v('adminEditPrenom')) { _authMsg('adminEditMsg', 'error', 'Entrez un nom et un prénom.'); return; }
+  const body = { nom: v('adminEditNom'), prenom: v('adminEditPrenom'), email: v('adminEditEmail'), status: v('adminEditStatus') };
+  if (_byId('adminEditOrg')) body.organisation = v('adminEditOrg'); else body.date_naissance = v('adminEditDdn');
+  const res = await api(`/api/admin/users/${v('adminEditUid')}`, 'PUT', body);
+  if (!res.ok) { _authMsg('adminEditMsg', 'error', res.error || "Les modifications n'ont pas pu être enregistrées."); return; }
+  closeModal('modalAdminEditUser');
+  toast('Compte modifié');
+  showView(currentView);
 }
-
 async function adminResetUserPassword() {
-  const uid   = document.getElementById('adminEditUid').value;
-  const pw    = document.getElementById('adminEditNewPw').value;
-  const msgEl = document.getElementById('adminEditPwMsg');
-  const res   = await api(`/api/admin/users/${uid}/reset-password`, 'POST', { new_password: pw });
-  if (res.ok) {
-    msgEl.innerHTML = '<span style="color:var(--teal2)">✅ Mot de passe réinitialisé.</span>';
-    document.getElementById('adminEditNewPw').value = '';
-  } else {
-    msgEl.innerHTML = `<span style="color:var(--red)">${res.error || 'Erreur'}</span>`;
-  }
+  const pw = _byId('adminEditNewPw').value, err = _validatePasswordFrontend(pw);
+  if (err) { _authMsg('adminEditPwMsg', 'error', err); return; }
+  const res = await api(`/api/admin/users/${_byId('adminEditUid').value}/reset-password`, 'POST', { new_password: pw });
+  if (!res.ok) { _authMsg('adminEditPwMsg', 'error', res.error || "Le mot de passe n'a pas pu être remplacé."); return; }
+  _byId('adminEditNewPw').value = '';
+  _drawPwHint(_byId('adminEditNewPw'));
+  _authMsg('adminEditPwMsg', 'success', 'Mot de passe remplacé, et la personne est déconnectée partout. Transmettez-lui le nouveau.');
 }
-
-async function adminDeleteUser(uid, name) {
-  if (!confirm(`Supprimer définitivement le compte de ${name} ?\n\nCette action est irréversible.`)) return;
+const _ADM_DEL = 'La suppression est définitive. Pour un patient, son dossier part aussi dans la corbeille et ses prochains rendez-vous sont annulés.';
+async function adminDeleteUser(uid) {
+  const name = await _admUserName(uid);
+  if (!await confirmDialog({ title: `Supprimer le compte de ${name} ?`, body: _ADM_DEL, confirmLabel: 'Supprimer', danger: true })) return;
   const res = await api(`/api/admin/users/${uid}`, 'DELETE');
-  if (res.ok) {
-    closeModal('modalAdminEditUser');
-    _updatePendingBadge();
-    showView(currentView);
-  } else {
-    alert(res.error || 'Erreur lors de la suppression.');
-  }
+  if (!res.ok) { toast(res.error || "Le compte n'a pas pu être supprimé.", 'error'); return; }
+  closeModal('modalAdminEditUser');
+  toast(`Compte de ${name} supprimé`);
+  showView(currentView);
 }
-
-function toggleAdminUserSelection(uid, label) {
-  if (!window._selAdminUsers) window._selAdminUsers = [];
-  const checkbox = document.getElementById(`userCheck_${uid}`);
-  const card     = document.getElementById(`userCard_${uid}`);
-  if (checkbox?.checked) {
-    if (!window._selAdminUsers.find(u => u.id === uid)) window._selAdminUsers.push({ id: uid, label });
-    if (card) card.style.borderColor = 'var(--teal)';
-  } else {
-    window._selAdminUsers = window._selAdminUsers.filter(u => u.id !== uid);
-    if (card) card.style.borderColor = '';
-  }
-  _updateAdminActionBar();
-}
-
-function _updateAdminActionBar() {
-  const bar = document.getElementById('adminUserActionBar');
-  if (!bar) return;
-  const sel = window._selAdminUsers || [];
-  if (sel.length === 0) { bar.style.display = 'none'; return; }
-  bar.style.display = 'flex';
-  const countEl  = bar.querySelector('.sel-count');
-  const modifyBtn = bar.querySelector('.admin-modify-btn');
-  if (countEl)  countEl.textContent = sel.length === 1 ? sel[0].label : `${sel.length} utilisateurs sélectionnés`;
-  if (modifyBtn) modifyBtn.style.display = sel.length === 1 ? '' : 'none';
-}
-
 async function adminDeleteSelected() {
-  const sel = window._selAdminUsers || [];
+  const sel = _adm.users.filter(u => _adm.sel.has(u.id));
   if (!sel.length) return;
-  const names = sel.map(u => u.label).join(', ');
-  const msg = sel.length === 1
-    ? `Supprimer définitivement le compte de ${names} ?`
-    : `Supprimer définitivement ces ${sel.length} comptes ?\n${names}`;
-  if (!confirm(msg + '\n\nCette action est irréversible.')) return;
-  for (const u of sel) await api(`/api/admin/users/${u.id}`, 'DELETE');
-  window._selAdminUsers = [];
-  _updatePendingBadge();
+  if (sel.length === 1) return adminDeleteUser(sel[0].id);
+  if (!await confirmDialog({ title: `Supprimer ${sel.length} comptes ?`, body: `${sel.slice(0, 8).map(_admName).join('\n')}${sel.length > 8 ? `\net ${sel.length - 8} autres` : ''}\n\n${_ADM_DEL}`, confirmLabel: `Supprimer ${sel.length} comptes`, danger: true })) return;
+  let failed = 0;
+  for (const u of sel) { const r = await api(`/api/admin/users/${u.id}`, 'DELETE'); if (r.ok) _adm.sel.delete(u.id); else failed++; }
+  toast(failed ? `${failed} compte${failed > 1 ? 's' : ''} non supprimé${failed > 1 ? 's' : ''}. Réessayez.` : `${sel.length} comptes supprimés`, failed ? 'error' : 'success');
   showView(currentView);
 }
 
-// ─── ADMIN: ALL USERS ─────────────────────────────────────────────────────────
-async function renderAdminUsers(c) {
-  c.innerHTML = '<div style="color:var(--text3);padding:40px;text-align:center">Chargement…</div>';
-  const users = await api('/api/admin/users');
-  if (!Array.isArray(users)) {
-    const msg = (users && users.error) || 'Impossible de charger la liste des utilisateurs.';
-    c.innerHTML = `<div style="color:var(--red);padding:40px;text-align:center">⚠ ${escH(msg)}</div>`;
-    return;
-  }
-  if (users.length === 0) {
-    c.innerHTML = '<div style="color:var(--text3);padding:40px;text-align:center">Aucun utilisateur.</div>';
-    return;
-  }
-  window._selAdminUsers = [];
-  const roles = ['tous','medecin','patient'];
-  const roleLabels = {tous:'Tous',medecin:'Médecins',patient:'Patients'};
-  c.innerHTML = `
-    <div id="adminUserActionBar" style="display:none;position:sticky;top:0;z-index:10;background:var(--teal-dim);border:1px solid var(--teal-border);border-radius:10px;padding:12px 16px;margin-bottom:14px;align-items:center;gap:12px;flex-wrap:wrap">
-      <span style="font-size:13px;font-weight:600;color:var(--teal2)">✔ <span class="sel-count"></span></span>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-left:auto">
-        <button class="btn btn-primary btn-sm admin-modify-btn" onclick="adminOpenEditUser(window._selAdminUsers?.[0]?.id)">✏️ Modifier</button>
-        <button class="btn btn-sm" style="background:var(--red-dim);color:var(--red);border-color:var(--red)"
-                onclick="adminDeleteSelected()">🗑️ Supprimer</button>
-      </div>
-    </div>
-    <div style="display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap">
-      ${roles.map(r => `
-        <button class="btn ${r==='tous'?'btn-primary':'btn-ghost'} btn-sm" id="filterBtn_${r}"
-                onclick="filterAdminUsers('${r}')" style="font-size:12px">${roleLabels[r]}</button>
-      `).join('')}
-      <input class="form-input" id="adminUserSearch" placeholder="Rechercher…"
-             style="flex:1;min-width:180px;max-width:280px;padding:6px 12px;font-size:13px"
-             oninput="filterAdminUsers(window._adminFilter||'tous')">
-    </div>
-    <div id="adminUserList">
-      ${users.map(u => _renderAdminUserCard(u, false)).join('')}
-    </div>`;
-  window._adminUsers = users;
-  window._adminFilter = 'tous';
-}
-
-function filterAdminUsers(role) {
-  window._adminFilter = role;
-  const q = (document.getElementById('adminUserSearch')?.value || '').toLowerCase();
-  document.querySelectorAll('[id^="filterBtn_"]').forEach(b => {
-    b.className = 'btn btn-sm ' + (b.id === 'filterBtn_' + role ? 'btn-primary' : 'btn-ghost');
-    b.style.fontSize = '12px';
-  });
-  const filtered = (window._adminUsers || []).filter(u =>
-    (role === 'tous' || u.role === role) &&
-    (!q || `${u.nom} ${u.prenom} ${u.username} ${u.email||''} ${u.organisation||''}`.toLowerCase().includes(q))
-  );
-  document.getElementById('adminUserList').innerHTML =
-    filtered.length ? filtered.map(u => _renderAdminUserCard(u, false)).join('') :
-    '<div style="color:var(--text3);padding:20px;text-align:center">Aucun résultat.</div>';
-  // Re-highlight all selected cards still visible after filtering
-  (window._selAdminUsers || []).forEach(s => {
-    const card = document.getElementById(`userCard_${s.id}`);
-    if (card) card.style.borderColor = 'var(--teal)';
-  });
-  _updateAdminActionBar();
-}
-
-// ─── ADMIN: CREATE MÉDECIN ────────────────────────────────────────────────────
+// ── Créer un médecin ──
 function renderAdminCreateMedecin(c) {
-  c.innerHTML = `
-    <div class="card" style="max-width:580px;padding:28px 32px">
-      <div class="section-title" style="margin-bottom:20px">➕ Créer un compte médecin</div>
-      <div style="display:flex;gap:14px">
-        <div class="form-group" style="flex:1">
-          <label class="form-label">Nom *</label>
-          <input class="form-input" id="cmNom" placeholder="Nom de famille" autocomplete="family-name">
-        </div>
-        <div class="form-group" style="flex:1">
-          <label class="form-label">Prénom *</label>
-          <input class="form-input" id="cmPrenom" placeholder="Prénom" autocomplete="given-name">
-        </div>
-      </div>
-      <div class="form-group">
-        <label class="form-label">Identifiant de connexion *</label>
-        <input class="form-input" id="cmUsername" placeholder="Ex : dr.dupont" autocomplete="off">
-      </div>
-      <div class="form-group">
-        <label class="form-label">Mot de passe * <span style="color:var(--text3);font-weight:400">(min. 8 caractères)</span></label>
-        <input class="form-input" type="password" id="cmPassword" placeholder="••••••••" autocomplete="new-password">
-      </div>
-      <div class="form-group">
-        <label class="form-label">Email</label>
-        <input class="form-input" type="email" id="cmEmail" placeholder="medecin@clinique.fr" autocomplete="email">
-      </div>
-      <div class="form-group">
-        <label class="form-label">Établissement / Organisation</label>
-        <input class="form-input" id="cmOrganisation" placeholder="Clinique, hôpital, cabinet..." autocomplete="organization">
-      </div>
-      <div class="form-group">
-        <label class="form-label">Date de naissance</label>
-        <input class="form-input" type="date" id="cmDateNaissance">
-      </div>
-      <div id="cmMsg" style="margin-bottom:14px"></div>
-      <div style="display:flex;gap:10px">
-        <button class="btn btn-primary" style="flex:1;justify-content:center" onclick="adminSubmitCreateMedecin()">Créer le compte médecin</button>
-        <button class="btn btn-ghost" onclick="showView('admin-dashboard')">Annuler</button>
-      </div>
-    </div>`;
-  initPasswordToggles();
+  c.innerHTML = `${_admHead('Créer un médecin', 'Le compte est ouvert tout de suite.')}
+    <form class="page-narrow" id="cmForm" novalidate onsubmit="adminSubmitCreateMedecin();return false">
+      <div class="field-grid">${_setField('cmPrenom', 'Prénom', '')}${_setField('cmNom', 'Nom', '')}
+      ${_setField('cmEmail', 'E-mail', '', 'type="email"')}<div class="field"><label class="field-label" for="cmOrganisation">Établissement <span class="muted">(facultatif)</span></label><input class="input" id="cmOrganisation"></div>
+      <div class="field"><label class="field-label" for="cmDateNaissance">Date de naissance <span class="muted">(facultatif)</span></label><input class="input" type="date" id="cmDateNaissance"></div>${_setField('cmUsername', 'Identifiant', '', 'placeholder="dr.dupont" autocomplete="off" autocapitalize="none" spellcheck="false"')}
+      <div class="field field-wide"><label class="field-label" for="cmPassword">Mot de passe</label><input class="input" id="cmPassword" value="${escA(generatePassword())}" autocomplete="off" data-pw-rules="cmPwHint"><p class="field-hint" id="cmPwHint"></p></div></div>
+      ${_setMsg('cmMsg')}
+      <div class="btn-group"><button type="submit" class="btn btn-primary">Créer le compte</button><button type="button" class="btn" onclick="showView('admin-users')">Annuler</button></div>
+    </form>`;
+  _drawPwHint(_byId('cmPassword'));
 }
-
 async function adminSubmitCreateMedecin() {
-  const nom            = document.getElementById('cmNom').value.trim();
-  const prenom         = document.getElementById('cmPrenom').value.trim();
-  const username       = document.getElementById('cmUsername').value.trim();
-  const password       = document.getElementById('cmPassword').value;
-  const email          = document.getElementById('cmEmail').value.trim();
-  const organisation   = document.getElementById('cmOrganisation').value.trim();
-  const date_naissance = document.getElementById('cmDateNaissance').value;
-  const msgEl = document.getElementById('cmMsg');
-
-  if (!nom || !prenom || !username || !password) {
-    msgEl.innerHTML = '<div class="auth-msg auth-msg-error">Nom, prénom, identifiant et mot de passe sont requis.</div>'; return;
-  }
-  if (password.length < 8) {
-    msgEl.innerHTML = '<div class="auth-msg auth-msg-error">Le mot de passe doit contenir au moins 8 caractères.</div>'; return;
-  }
-  const res = await api('/api/admin/medecins','POST',{nom,prenom,username,password,email,organisation,date_naissance});
-  if (res.ok) {
-    msgEl.innerHTML = `<div class="auth-msg auth-msg-success">Compte médecin créé — ID : <strong>${res.medecin_code}</strong></div>`;
-    ['cmNom','cmPrenom','cmUsername','cmPassword','cmEmail','cmOrganisation','cmDateNaissance'].forEach(id => {
-      document.getElementById(id).value = '';
-    });
-  } else {
-    msgEl.innerHTML = `<div class="auth-msg auth-msg-error">${res.error || 'Erreur lors de la création.'}</div>`;
-  }
+  const v = id => _byId(id).value.trim(), password = _byId('cmPassword').value;
+  const body = { nom: v('cmNom'), prenom: v('cmPrenom'), username: v('cmUsername'), password, email: v('cmEmail'), organisation: v('cmOrganisation'), date_naissance: v('cmDateNaissance') };
+  const err = !body.nom || !body.prenom || body.username.length < 3 ? 'Entrez un nom, un prénom et un identifiant de 3 caractères au moins.' : _validatePasswordFrontend(password);
+  if (err) { _authMsg('cmMsg', 'error', err); return; }
+  const btn = _byId('cmForm').querySelector('[type=submit]');
+  if (btn.getAttribute('aria-busy') === 'true') return;
+  btn.setAttribute('aria-busy', 'true');
+  const res = await api('/api/admin/medecins', 'POST', body);
+  btn.removeAttribute('aria-busy');
+  if (!res.ok) { _authMsg('cmMsg', 'error', res.error || "Le compte n'a pas pu être créé."); return; }
+  _admCreated(`${drLabel(`${body.prenom} ${body.nom}`)} peut se connecter. Son code médecin est ${res.medecin_code}.`, { username: res.username || body.username, password }, false, 'admin-create-medecin');
+}
+function _admCreated(text, creds, sent, again) {
+  showModal('Compte créé', `<p>${escH(text)}</p>${creds ? credentialsHTML(creds.username, creds.password) : ''}
+    <div class="notice ${sent ? 'notice-ok' : 'notice-warn'}">${icon(sent ? 'mail' : 'alert')}<div>${sent ? 'Les identifiants sont partis par e-mail.' : "Aucun e-mail n'est parti. Transmettez ces identifiants : le mot de passe ne sera plus affiché."}</div></div>`,
+  () => { closeModal(); showView(again === 'admin-create-medecin' ? 'admin-users' : 'admin-patients'); }, { confirmLabel: 'Terminer', cancelLabel: 'En créer un autre' });
+  showView(again);
 }
 
-// ─── ADMIN: CREATE PATIENT ────────────────────────────────────────────────────
-
+// ── Créer un patient ──
 async function renderAdminCreatePatient(c) {
-  const medecins = await api('/api/admin/users?role=medecin');
-  const medecinOptions = Array.isArray(medecins)
-    ? medecins.filter(m => m.status === 'active').map(m =>
-        `<option value="${m.id}">${m.nom} ${m.prenom}${m.medecin_code ? ' ('+m.medecin_code+')' : ''}</option>`
-      ).join('')
-    : '';
-  c.innerHTML = `
-    <div class="card" style="max-width:620px;padding:28px 32px">
-      <div class="section-title" style="margin-bottom:20px">🧑 Créer un dossier patient</div>
-      <div style="display:flex;gap:14px">
-        <div class="form-group" style="flex:1">
-          <label class="form-label">Nom *</label>
-          <input class="form-input" id="apNom" placeholder="Nom de famille">
-        </div>
-        <div class="form-group" style="flex:1">
-          <label class="form-label">Prénom *</label>
-          <input class="form-input" id="apPrenom" placeholder="Prénom">
-        </div>
-      </div>
-      <div style="display:flex;gap:14px">
-        <div class="form-group" style="flex:1">
-          <label class="form-label">Date de naissance</label>
-          <input class="form-input" type="date" id="apDdn">
-        </div>
-        <div class="form-group" style="flex:1">
-          <label class="form-label">Sexe</label>
-          <select class="form-input" id="apSexe">
-            <option value="">-- Choisir --</option>
-            <option value="M">Masculin</option>
-            <option value="F">Féminin</option>
-          </select>
-        </div>
-      </div>
-      <div style="display:flex;gap:14px">
-        <div class="form-group" style="flex:1">
-          <label class="form-label">Téléphone</label>
-          <input class="form-input" id="apTel" placeholder="06 xx xx xx xx">
-        </div>
-        <div class="form-group" style="flex:1">
-          <label class="form-label">Email *</label>
-          <input class="form-input" type="email" id="apEmail" placeholder="patient@email.com" required>
-        </div>
-      </div>
-      <div class="form-group">
-        <label class="form-label">Médecin référent</label>
-        <select class="form-input" id="apMedecinId">${medecinOptions}</select>
-      </div>
-      <div class="form-group">
-        <label class="form-label">Antécédents <span style="color:var(--text3);font-weight:400">(séparés par virgule)</span></label>
-        <input class="form-input" id="apAnt" placeholder="Ex: Glaucome, Diabète...">
-      </div>
-      <div class="form-group">
-        <label class="form-label">Allergies <span style="color:var(--text3);font-weight:400">(séparées par virgule)</span></label>
-        <input class="form-input" id="apAllerg" placeholder="Ex: Pénicilline...">
-      </div>
-      <div class="form-group" style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
-        <input type="checkbox" id="apSendEmail" checked style="width:16px;height:16px;cursor:pointer">
-        <label for="apSendEmail" style="font-size:13px;cursor:pointer">Envoyer les identifiants par email au patient</label>
-      </div>
-      <div id="apMsg" style="margin-bottom:14px"></div>
-      <div style="display:flex;gap:10px">
-        <button class="btn btn-primary" style="flex:1;justify-content:center" onclick="adminSubmitCreatePatient()">Créer le dossier patient</button>
-        <button class="btn btn-ghost" onclick="showView('admin-dashboard')">Annuler</button>
-      </div>
-    </div>`;
+  const medecins = await api('/api/admin/users?role=medecin&status=active');
+  const list = Array.isArray(medecins) ? medecins.sort((a, b) => _norm(a.nom).localeCompare(_norm(b.nom))) : [];
+  c.innerHTML = `${_admHead('Créer un patient', 'Le dossier et le compte du patient sont créés ensemble.')}
+    <form class="page-narrow" id="apForm" novalidate onsubmit="adminSubmitCreatePatient();return false">
+      <div class="field-grid">${_setField('apPrenom', 'Prénom', '')}${_setField('apNom', 'Nom', '')}${_setField('apDdn', 'Date de naissance', '', 'type="date"')}
+      <div class="field"><label class="field-label" for="apSexe">Sexe</label><select class="input" id="apSexe"><option value="">Choisir</option><option value="F">Féminin</option><option value="M">Masculin</option></select></div>
+      ${_setField('apEmail', 'E-mail', '', 'type="email"')}${_setField('apTel', 'Téléphone', '', 'type="tel"')}
+      <div class="field field-wide"><label class="field-label" for="apMedecinId">Médecin</label><select class="input" id="apMedecinId"><option value="">Choisir un médecin</option>${list.map(m => `<option value="${escA(m.id)}">${escH(m.nom)} ${escH(m.prenom)}${m.medecin_code ? ` (${escH(m.medecin_code)})` : ''}</option>`).join('')}</select>${list.length ? '' : '<p class="field-hint">Aucun médecin actif. Créez-en un d\'abord.</p>'}</div>
+      <div class="field"><label class="field-label" for="apAnt">Antécédents <span class="muted">(séparés par une virgule)</span></label><input class="input" id="apAnt"></div><div class="field"><label class="field-label" for="apAllerg">Allergies <span class="muted">(séparées par une virgule)</span></label><input class="input" id="apAllerg"></div></div>
+      <label class="check"><input type="checkbox" id="apSendEmail" checked><span>Envoyer ses identifiants au patient par e-mail</span></label>
+      ${_setMsg('apMsg')}
+      <div class="btn-group"><button type="submit" class="btn btn-primary">Créer le patient</button><button type="button" class="btn" onclick="showView('admin-patients')">Annuler</button></div>
+    </form>`;
 }
-
 async function adminSubmitCreatePatient() {
-  const nom        = document.getElementById('apNom').value.trim();
-  const prenom     = document.getElementById('apPrenom').value.trim();
-  const ddn        = document.getElementById('apDdn').value;
-  const sexe       = document.getElementById('apSexe').value;
-  const telephone  = document.getElementById('apTel').value.trim();
-  const email      = document.getElementById('apEmail').value.trim();
-  const medecin_id = document.getElementById('apMedecinId')?.value || '';
-  const send_email = document.getElementById('apSendEmail').checked;
-  const antecedents = document.getElementById('apAnt').value.split(',').map(s=>s.trim()).filter(Boolean);
-  const allergies   = document.getElementById('apAllerg').value.split(',').map(s=>s.trim()).filter(Boolean);
-  const msgEl = document.getElementById('apMsg');
-
-  if (!nom || !prenom) {
-    msgEl.innerHTML = '<div class="auth-msg auth-msg-error">Nom et prénom sont requis.</div>'; return;
-  }
-  if (!email || !email.includes('@')) {
-    msgEl.innerHTML = '<div class="auth-msg auth-msg-error">L\'adresse email est obligatoire.</div>'; return;
-  }
-  const res = await api('/api/admin/patients','POST',{nom,prenom,ddn,sexe,telephone,email,medecin_id,send_email,antecedents,allergies});
-  if (res.ok) {
-    let msg = `<div class="auth-msg auth-msg-success">Patient créé — ID : <strong>${res.id}</strong>`;
-    if (res.credentials) {
-      msg += `<br>Identifiant : <strong>${res.credentials.username}</strong> · Mot de passe : <strong>${res.credentials.password}</strong>`;
-      if (res.credentials.email_sent) msg += ' · Email envoyé ✓';
-    }
-    msg += '</div>';
-    msgEl.innerHTML = msg;
-    ['apNom','apPrenom','apDdn','apTel','apEmail','apAnt','apAllerg'].forEach(id => {
-      const el = document.getElementById(id); if (el) el.value = '';
-    });
-    document.getElementById('apSendEmail').checked = true;
-  } else {
-    msgEl.innerHTML = `<div class="auth-msg auth-msg-error">${res.error || 'Erreur lors de la création.'}</div>`;
-  }
+  const v = id => _byId(id).value.trim(), split = id => v(id).split(',').map(s => s.trim()).filter(Boolean);
+  const body = { nom: v('apNom'), prenom: v('apPrenom'), ddn: v('apDdn'), sexe: v('apSexe'), telephone: v('apTel'), email: v('apEmail'), medecin_id: v('apMedecinId'), send_email: _byId('apSendEmail').checked, antecedents: split('apAnt'), allergies: split('apAllerg') };
+  const err = !body.nom || !body.prenom ? 'Entrez un nom et un prénom.' : !/^\S+@\S+\.\S+$/.test(body.email) ? 'Entrez une adresse e-mail valide.' : !body.medecin_id ? 'Choisissez un médecin.' : null;
+  if (err) { _authMsg('apMsg', 'error', err); return; }
+  const btn = _byId('apForm').querySelector('[type=submit]');
+  if (btn.getAttribute('aria-busy') === 'true') return;
+  btn.setAttribute('aria-busy', 'true');
+  const res = await api('/api/admin/patients', 'POST', body);
+  btn.removeAttribute('aria-busy');
+  if (!res.ok) { _authMsg('apMsg', 'error', res.error || "Le patient n'a pas pu être créé."); return; }
+  _admCreated(`Dossier ${res.id} créé pour ${body.prenom} ${body.nom}.`, res.credentials, !!res.credentials?.email_sent, 'admin-create-patient');
 }
 
-
-// ─── ADMIN: PATIENT RECORDS MANAGEMENT ───────────────────────────────────────
+// ── Patients et médecins ──
 async function renderAdminPatients(c) {
-  c.innerHTML = '<div style="color:var(--text3);padding:40px;text-align:center">Chargement…</div>';
-  // Pre-load médecins list for the assignment dropdowns
-  const [patients, medRows] = await Promise.all([
-    api('/api/admin/patients'),
-    api('/api/admin/users?role=medecin'),
-  ]);
-  window._adminMedecins = Array.isArray(medRows)
-    ? medRows.map(m => ({ id: m.id, label: `${m.prenom||''} ${m.nom||''}`.trim() || m.username }))
-    : [];
-  if (!Array.isArray(patients)) {
-    c.innerHTML = '<div style="color:var(--red);padding:20px">Erreur de chargement.</div>';
-    return;
-  }
-
-  c.innerHTML = `
-    <div style="margin-bottom:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-      <div style="font-size:15px;font-weight:700">🗂 Dossiers patients (${patients.length})</div>
-      <input class="form-input" id="adminPatSearch" placeholder="Rechercher nom, prénom, ID…"
-             style="flex:1;min-width:180px;max-width:300px;padding:6px 12px;font-size:13px"
-             oninput="filterAdminPatients()">
-    </div>
-    <div style="font-size:12px;color:var(--amber);background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.3);border-radius:8px;padding:10px 14px;margin-bottom:16px">
-      ⚠️ Cette vue liste les <strong>dossiers patients</strong> (pas les comptes utilisateurs). Supprimer ici efface définitivement le dossier médical du patient.
-    </div>
-    <div id="adminPatList">
-      ${patients.map(p => _renderAdminPatCard(p)).join('')}
-    </div>`;
-  window._adminPats = patients;
+  const [patients, meds] = await Promise.all([api('/api/admin/patients'), api('/api/admin/users?role=medecin&status=active')]);
+  const head = _admHead('Patients', '', `<button type="button" class="btn btn-primary" onclick="showView('admin-create-patient')">${icon('plus', 15)}Créer un patient</button>`);
+  if (!Array.isArray(patients)) { c.innerHTML = head + _admError(); return; }
+  _adm.pats = patients;
+  _adm.medecins = Array.isArray(meds) ? meds : [];
+  const none = patients.filter(p => !p.medecin_id).length;
+  if (!none) _adm.pOnly = false;
+  c.innerHTML = `${head}
+    <div class="toolbar"><label class="search">${icon('search', 15)}<span class="sr-only">Rechercher un patient</span><input class="input" type="search" id="adminPatSearch" placeholder="Nom ou numéro de dossier" autocomplete="off" value="${escA(_adm.pq)}" oninput="_adm.pq=this.value;_adm.limit=100;filterAdminPatients()"></label>
+      ${none ? `<div class="seg" role="group" aria-label="Filtrer"><button type="button" data-ponly="0" onclick="_adm.pOnly=false;filterAdminPatients()">Tous ${patients.length}</button><button type="button" data-ponly="1" onclick="_adm.pOnly=true;filterAdminPatients()">Sans médecin ${none}</button></div>` : ''}</div>
+    <div id="adminPatList"></div>`;
+  filterAdminPatients();
 }
-
-function _renderAdminPatCard(p) {
-  const medLabel = p.medecin_label
-    ? `<span style="color:var(--teal2);font-size:11px">🩺 ${escH(p.medecin_label)}</span>`
-    : `<span style="color:var(--amber);font-size:11px">⚠ Sans médecin</span>`;
-  const accLabel = p.patient_username
-    ? `<span style="color:var(--teal2);font-size:11px">👤 ${escH(p.patient_username)}</span>`
-    : `<span style="color:var(--text3);font-size:11px">Pas de compte</span>`;
-  return `
-    <div class="card" style="margin-bottom:10px;padding:14px 18px;flex-wrap:wrap;gap:12px" id="adminPatCard_${p.id}">
-      <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
-        <div style="width:38px;height:38px;border-radius:50%;background:var(--teal-dim);border:2px solid var(--teal);display:flex;align-items:center;justify-content:center;font-size:17px;flex-shrink:0">👤</div>
-        <div style="flex:1;min-width:160px">
-          <div style="font-weight:600;font-size:14px">${escH(p.prenom)} ${escH(p.nom)}</div>
-          <div style="font-size:12px;color:var(--text2);margin-top:3px;display:flex;gap:10px;flex-wrap:wrap">
-            <span style="color:var(--text3);font-family:monospace">${p.id}</span>
-            ${medLabel}
-            ${accLabel}
-            <span style="color:var(--text3)">📅 ${p.created_at||'—'}</span>
-          </div>
-        </div>
-        <div style="display:flex;gap:6px;flex-shrink:0">
-          <button class="btn btn-ghost btn-sm" onclick="adminEditPatient('${p.id}')">✏️ Modifier</button>
-          <button class="btn btn-sm" style="background:var(--red-dim);color:var(--red);border-color:rgba(239,68,68,.3)"
-                  onclick="adminDeletePatientRecord('${p.id}','${(p.prenom+' '+p.nom).replace(/'/g,"\\'")}')">
-            🗑️ Supprimer
-          </button>
-        </div>
-      </div>
-    </div>`;
-}
-
 function filterAdminPatients() {
-  const q = (document.getElementById('adminPatSearch')?.value || '').toLowerCase();
-  const filtered = (window._adminPats || []).filter(p =>
-    !q || `${p.nom} ${p.prenom} ${p.id}`.toLowerCase().includes(q)
-  );
-  document.getElementById('adminPatList').innerHTML =
-    filtered.length ? filtered.map(p => _renderAdminPatCard(p)).join('') :
-    '<div style="color:var(--text3);padding:20px;text-align:center">Aucun résultat.</div>';
+  document.querySelectorAll('[data-ponly]').forEach(b => b.setAttribute('aria-pressed', (b.dataset.ponly === '1') === _adm.pOnly));
+  const list = matchPatients(_adm.pats, _adm.pq).filter(p => !_adm.pOnly || !p.medecin_id);
+  _byId('adminPatList').innerHTML = !list.length ? `<div class="empty"><h2 class="empty-title">Aucun patient trouvé</h2><p class="empty-text">${_adm.pq ? 'Essayez un autre nom.' : 'Créez le premier patient.'}</p></div>`
+    : `<div class="table-wrap"><table class="table table-stack adm-table adm-rows"><thead><tr><th scope="col">Nom</th><th scope="col">Dossier</th><th scope="col">Médecin</th><th scope="col">Compte</th><th scope="col" class="col-wide">Créé le</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>
+      ${list.slice(0, _adm.limit).map(p => `<tr data-pid="${escA(p.id)}"><td data-label="Nom" class="wrap adm-name"><div>${_admNameHTML(p)}</div></td><td class="num adm-sub" data-label="Dossier">${escH(p.id)}${p.medecin_label ? `<span class="adm-m">, ${escH(drLabel(p.medecin_label))}</span>` : ''}</td><td data-label="Médecin" class="wrap adm-state${p.medecin_label ? ' adm-x' : ''}">${p.medecin_label ? escH(drLabel(p.medecin_label)) : '<span class="status status-warn">Aucun médecin</span>'}</td><td data-label="Compte" class="wrap adm-x">${escH(p.patient_username) || _none}</td><td class="num col-wide" data-label="Créé le">${fmtDate(p.created_at) || _none}</td>
+        <td class="cell-actions"><div class="btn-group"><button type="button" class="btn btn-sm adm-wide" data-act="edit-patient">${p.medecin_id ? 'Changer de médecin' : 'Choisir un médecin'}</button>
+        <details class="menu"><summary class="btn btn-sm btn-icon" aria-label="Autres actions pour ${escA(_admName(p))}">${icon('dots', 14)}</summary><div class="menu-list"><button type="button" class="menu-item" data-act="edit-patient">${icon('user')}${p.medecin_id ? 'Changer de médecin' : 'Choisir un médecin'}</button><hr><button type="button" class="menu-item danger" data-act="delete-patient">${icon('trash')}Supprimer le dossier</button></div></details></div></td></tr>`).join('')}</tbody></table></div>
+      ${list.length > _adm.limit ? `<div class="toolbar pt-more"><button type="button" class="btn" onclick="_adm.limit+=200;filterAdminPatients()">Afficher plus</button><span class="muted">${_adm.limit} sur ${list.length}</span></div>` : ''}`;
 }
-
 async function adminEditPatient(pid) {
-  const medecins = window._adminMedecins || [];
-  showModal('✏️ Modifier le patient', '<div style="color:var(--text3);text-align:center;padding:20px">Chargement…</div>');
-
-  const p = await api(`/api/admin/patients/${pid}`);
-  if (p.error) { showToast(p.error, 'error'); closeModal(); return; }
-
-  const medOptions = medecins.map(m =>
-    `<option value="${m.id}" ${m.id === p.medecin_id ? 'selected' : ''}>${escH(m.label)}</option>`
-  ).join('');
-
-  const body = document.getElementById('modalDynBody');
-  if (!body) return;
-  body.innerHTML = `
-    <div style="margin-bottom:16px">
-      <div style="font-size:14px;font-weight:700">${escH(p.prenom)} ${escH(p.nom)}</div>
-      <div style="font-size:12px;color:var(--text3);font-family:monospace">${p.id}</div>
-    </div>
-
-    <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:16px">
-      <div style="font-size:12px;font-weight:600;color:var(--text2);margin-bottom:10px">🩺 Médecin responsable</div>
-      ${p.medecin_id
-        ? `<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-             <div style="font-size:13px;color:var(--teal2);font-weight:600">${escH(p.medecin_label || p.medecin_id)}</div>
-             <button class="btn btn-ghost btn-sm" style="color:var(--red);border-color:var(--red)"
-                     onclick="adminDetachMedecin('${pid}','${escH(p.medecin_label)}',true)">
-               ✕ Détacher ce médecin
-             </button>
-           </div>`
-        : `<div style="font-size:12px;color:var(--amber);margin-bottom:10px">⚠ Aucun médecin affecté</div>`
-      }
-
-      <div class="form-group" style="margin-bottom:8px">
-        <label class="form-label">${p.medecin_id ? 'Changer de médecin' : 'Affecter un médecin'}</label>
-        <select class="form-input" id="adminPatMedSel">
-          <option value="">— Sélectionner —</option>
-          ${medOptions}
-        </select>
-      </div>
-      <button class="btn btn-primary btn-sm" onclick="adminAssignMedecin('${pid}',true)">
-        ✓ ${p.medecin_id ? 'Changer le médecin' : 'Affecter ce médecin'}
-      </button>
-    </div>
-  `;
+  const live = navToken('adm-dialog'), p = await api(`/api/admin/patients/${pid}`);
+  if (!live()) return;
+  if (!p?.id) { toast(p?.error || 'Patient introuvable', 'error'); return; }
+  const cur = p.medecin_label ? drLabel(p.medecin_label) : '';
+  showModal(`Médecin de ${_admName(p)}`, `<p class="help-lead">${cur ? `Médecin actuel : ${escH(cur)}.` : "Ce patient n'a pas de médecin."}</p>
+    <div class="field" id="admMedField"><label class="field-label" for="adminPatMedSel">${cur ? 'Nouveau médecin' : 'Médecin'}</label><select class="input" id="adminPatMedSel"><option value="">Choisir</option>${_adm.medecins.filter(m => m.id !== p.medecin_id).map(m => `<option value="${escA(m.id)}">${escH(m.nom)} ${escH(m.prenom)}${m.medecin_code ? ` (${escH(m.medecin_code)})` : ''}</option>`).join('')}</select><p class="field-error">${icon('alert', 14)}Choisissez un médecin.</p></div>
+    ${cur ? '<button type="button" class="btn btn-danger" id="admDetach">Retirer le médecin actuel</button>' : ''}`,
+  () => adminAssignMedecin(pid), { confirmLabel: cur ? 'Changer de médecin' : 'Affecter', size: 'sm' });
+  if (cur) _byId('admDetach').onclick = () => adminDetachMedecin(pid, cur);
 }
-
-async function adminAssignMedecin(pid, fromModal = false) {
-  const selId = fromModal ? 'adminPatMedSel' : `medSel_${pid}`;
-  const sel   = document.getElementById(selId);
-  const mid   = sel?.value || '';
-  if (!mid) { showToast('Sélectionnez un médecin dans la liste.', 'warning'); return; }
-  const res = await api(`/api/admin/patients/${pid}/medecin`, 'PUT', {medecin_id: mid});
-  if (res.ok) {
-    const med = (window._adminMedecins || []).find(m => m.id === mid);
-    showToast(`Médecin affecté : Dr. ${escH(med?.label || mid)}`, 'success');
-    if (fromModal) closeModal();
-    renderAdminPatients(document.getElementById('viewContent'));
-  } else {
-    showToast(res.error || 'Erreur lors de l\'affectation', 'error');
-  }
+async function adminAssignMedecin(pid) {
+  const sel = _byId('adminPatMedSel');
+  _byId('admMedField').classList.toggle('has-error', !sel.value);
+  if (!sel.value) return;
+  const label = sel.selectedOptions[0].textContent;
+  const res = await api(`/api/admin/patients/${pid}/medecin`, 'PUT', { medecin_id: sel.value });
+  if (!res.ok) { toast(res.error || "Le médecin n'a pas pu être affecté.", 'error'); return; }
+  closeModal();
+  toast(`Patient confié à ${label}`);
+  showView(currentView);
 }
-
-async function adminDetachMedecin(pid, medecinLabel, fromModal = false) {
-  if (!confirm(`Détacher "${medecinLabel}" de ce patient ?\nLe patient n'apparaîtra plus dans la liste de ce médecin.`)) return;
+async function adminDetachMedecin(pid, label) {
+  if (!await confirmDialog({ title: 'Retirer ce médecin ?', body: `Le patient n'apparaîtra plus dans la liste de ${label}. Il restera sans médecin jusqu'à une nouvelle affectation.`, confirmLabel: 'Retirer', danger: true })) return;
   const res = await api(`/api/admin/patients/${pid}/medecin`, 'DELETE');
-  if (res.ok) {
-    showToast('Médecin détaché — le patient passe en liste non-affectée.', 'success');
-    if (fromModal) closeModal();
-    renderAdminPatients(document.getElementById('viewContent'));
-  } else {
-    showToast(res.error || 'Erreur lors du détachement', 'error');
-  }
+  if (!res.ok) { toast(res.error || "Le médecin n'a pas pu être retiré.", 'error'); return; }
+  closeModal();
+  toast('Médecin retiré');
+  showView(currentView);
 }
-
-async function adminDeletePatientRecord(pid, name) {
-  if (!confirm(`Supprimer le dossier patient de ${name} ?\n\nLe dossier sera masqué (soft-delete) et restaurable depuis la corbeille.`)) return;
+async function adminDeletePatientRecord(pid) {
+  const name = _admName(_adm.pats.find(p => p.id === pid) || { id: pid });
+  if (!await confirmDialog({ title: `Supprimer le dossier de ${name} ?`, body: 'Le dossier part dans la corbeille et peut être restauré. Son compte de connexion est supprimé pour de bon et ses prochains rendez-vous sont annulés.', confirmLabel: 'Supprimer', danger: true })) return;
   const res = await api(`/api/admin/patients/${pid}`, 'DELETE');
-  if (res.ok) {
-    const card = document.getElementById(`adminPatCard_${pid}`);
-    if (card) card.remove();
-    window._adminPats = (window._adminPats || []).filter(p => p.id !== pid);
-    showUndoToast(`Dossier de ${name} supprimé`, async () => {
-      const r = await api(`/api/admin/patients/${pid}/restore`, 'POST');
-      if (r.ok) {
-        showToast('Dossier restauré — rechargez la vue', 'success');
-        renderAdminPatients(document.getElementById('viewContent'));
-      } else {
-        showToast(r.error || 'Restauration impossible', 'error');
-      }
-    });
-  } else {
-    alert(res.error || 'Erreur lors de la suppression.');
-  }
+  if (!res.ok) { toast(res.error || "Le dossier n'a pas pu être supprimé.", 'error'); return; }
+  showView(currentView);
+  showUndoToast('Dossier supprimé', () => adminRestorePatient(pid));
 }
 
-// ─── ADMIN: TRASH VIEW (soft-deleted patients) ───────────────────────────────
+// ── Corbeille ──
 async function renderAdminTrash(c) {
-  c.innerHTML = '<div style="color:var(--text3);padding:40px;text-align:center">Chargement…</div>';
   const rows = await api('/api/admin/patients/deleted');
-  if (!Array.isArray(rows)) {
-    c.innerHTML = '<div style="color:var(--red);padding:20px">Erreur de chargement.</div>';
-    return;
-  }
-  c.innerHTML = `
-    <div style="margin-bottom:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-      <div style="font-size:15px;font-weight:700">🗑️ Corbeille — dossiers supprimés (${rows.length})</div>
-    </div>
-    <div style="font-size:12px;color:var(--text2);background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px 14px;margin-bottom:16px">
-      Restaurez ici les patients supprimés par erreur. Les détails du journal d'audit restent anonymisés (RGPD) même après restauration.
-    </div>
-    <div id="adminTrashList">
-      ${rows.length ? rows.map(p => _renderTrashCard(p)).join('')
-                    : '<div style="color:var(--text3);padding:20px;text-align:center">Aucun dossier supprimé.</div>'}
-    </div>`;
+  const head = _admHead('Corbeille', 'Dossiers de patients supprimés. Restaurer un dossier remet aussi ses rendez-vous à venir, mais pas son compte de connexion.');
+  if (!Array.isArray(rows)) { c.innerHTML = head + _admError(); return; }
+  _adm.pats = rows;
+  c.innerHTML = head + (!rows.length ? '<div class="empty"><h2 class="empty-title">La corbeille est vide</h2><p class="empty-text">Les dossiers supprimés arrivent ici.</p></div>'
+    : `<div class="table-wrap"><table class="table table-stack table-plain adm-table"><thead><tr><th scope="col">Nom</th><th scope="col">Dossier</th><th scope="col">Supprimé le</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${rows.map(p => `<tr data-pid="${escA(p.id)}"><td data-label="Nom" class="wrap adm-name"><div>${_admNameHTML(p)}</div></td><td class="num" data-label="Dossier">${escH(p.id)}</td><td class="num" data-label="Supprimé le">${escH(fmtWhen(p.deleted_at)) || _none}</td><td class="cell-actions"><button type="button" class="btn btn-sm" data-act="restore-patient">${icon('undo', 14)}Restaurer</button></td></tr>`).join('')}</tbody></table></div>`);
 }
-
-function _renderTrashCard(p) {
-  return `
-    <div class="card" style="margin-bottom:10px;padding:14px 18px;display:flex;align-items:center;gap:14px;flex-wrap:wrap" id="trashCard_${p.id}">
-      <div style="width:38px;height:38px;border-radius:50%;background:var(--bg2);border:2px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:17px;flex-shrink:0">🗑️</div>
-      <div style="flex:1;min-width:160px">
-        <div style="font-weight:600;font-size:14px">${escH(p.prenom)} ${escH(p.nom)}</div>
-        <div style="font-size:12px;color:var(--text3);margin-top:3px">
-          <span style="font-family:monospace">${p.id}</span> · Supprimé le ${p.deleted_at || '—'}
-        </div>
-      </div>
-      <button class="btn btn-primary btn-sm" onclick="adminRestorePatient('${p.id}','${(p.prenom+' '+p.nom).replace(/'/g,"\\'")}')">
-        ↶ Restaurer
-      </button>
-    </div>`;
-}
-
-// ─── ADMIN: SECURITY EVENTS DASHBOARD ────────────────────────────────────────
-const _SEC_LABELS = {
-  login_failed:                  { icon:'🔴', label:'Échec connexion' },
-  login_totp_failed:             { icon:'🔴', label:'Échec 2FA' },
-  login_backup_code_used:        { icon:'🟠', label:'Code de secours utilisé' },
-  login_trusted_device:          { icon:'🟡', label:'Appareil de confiance' },
-  totp_regen_failed:             { icon:'🟠', label:'Regen 2FA échoué' },
-  totp_backup_codes_regenerated: { icon:'🟡', label:'Codes 2FA régénérés' },
-  admin_password_reset:          { icon:'🟠', label:'Reset mdp par admin' },
-  admin_user_deleted:            { icon:'🔴', label:'Utilisateur supprimé' },
-  admin_account_deactivated:     { icon:'🟠', label:'Compte désactivé' },
-  patient_deleted_gdpr:          { icon:'🟡', label:'Patient supprimé (RGPD)' },
-  GDPR_PURGE:                    { icon:'🔴', label:'Purge RGPD définitive' },
-  compte_verrouille:             { icon:'🔴', label:'Compte verrouillé' },
-};
-
-async function renderAdminSecurityEvents(c) {
-  c.innerHTML = '<div style="color:var(--text3);padding:40px;text-align:center">Chargement…</div>';
-  const events = await api('/api/admin/security-events?limit=200');
-  if (!Array.isArray(events)) {
-    c.innerHTML = '<div style="color:var(--red);padding:20px">Erreur de chargement.</div>';
-    return;
-  }
-
-  const actionCounts = {};
-  events.forEach(e => { actionCounts[e.action] = (actionCounts[e.action] || 0) + 1; });
-
-  const summaryItems = Object.entries(actionCounts)
-    .sort((a,b) => b[1] - a[1])
-    .map(([action, count]) => {
-      const {icon, label} = _SEC_LABELS[action] || {icon:'ℹ️', label: action};
-      return `<div style="background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:10px 14px;min-width:140px;text-align:center">
-        <div style="font-size:20px">${icon}</div>
-        <div style="font-weight:700;font-size:18px;color:var(--text)">${count}</div>
-        <div style="font-size:11px;color:var(--text3);margin-top:2px">${label}</div>
-      </div>`;
-    }).join('');
-
-  const rows = events.map(e => {
-    const {icon, label} = _SEC_LABELS[e.action] || {icon:'ℹ️', label: e.action};
-    const when = new Date(e.created_at).toLocaleString('fr-FR', {day:'2-digit',month:'2-digit',year:'2-digit',hour:'2-digit',minute:'2-digit'});
-    const ip = e.ip_address || '—';
-    const severity = e.action.startsWith('login_failed') || e.action.includes('verrouill') || e.action.includes('PURGE')
-      ? 'var(--red-dim)' : 'transparent';
-    return `<tr style="background:${severity}">
-      <td style="padding:8px 12px;font-size:12px;color:var(--text3)">${when}</td>
-      <td style="padding:8px 12px;font-size:13px">${icon} ${label}</td>
-      <td style="padding:8px 12px;font-size:12px;color:var(--text2)">${escH(e.actor||'—')}</td>
-      <td style="padding:8px 12px;font-size:11px;font-family:monospace;color:var(--text3)">${escH(ip)}</td>
-      <td style="padding:8px 12px;font-size:11px;color:var(--text3);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escH(e.detail||'')}">${escH(e.detail||'')}</td>
-    </tr>`;
-  }).join('');
-
-  c.innerHTML = `
-    <div style="margin-bottom:16px">
-      <div style="font-size:15px;font-weight:700;margin-bottom:12px">🔐 Événements de sécurité (${events.length} derniers)</div>
-      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:18px">${summaryItems}</div>
-    </div>
-    <div style="overflow-x:auto;border-radius:10px;border:1px solid var(--border)">
-      <table style="width:100%;border-collapse:collapse">
-        <thead>
-          <tr style="background:var(--bg2);border-bottom:2px solid var(--border)">
-            <th style="padding:8px 12px;font-size:11px;text-align:left;color:var(--text3);text-transform:uppercase;letter-spacing:.5px">Date</th>
-            <th style="padding:8px 12px;font-size:11px;text-align:left;color:var(--text3);text-transform:uppercase;letter-spacing:.5px">Événement</th>
-            <th style="padding:8px 12px;font-size:11px;text-align:left;color:var(--text3);text-transform:uppercase;letter-spacing:.5px">Acteur</th>
-            <th style="padding:8px 12px;font-size:11px;text-align:left;color:var(--text3);text-transform:uppercase;letter-spacing:.5px">IP</th>
-            <th style="padding:8px 12px;font-size:11px;text-align:left;color:var(--text3);text-transform:uppercase;letter-spacing:.5px">Détail</th>
-          </tr>
-        </thead>
-        <tbody>${rows || '<tr><td colspan="5" style="padding:20px;text-align:center;color:var(--text3)">Aucun événement.</td></tr>'}</tbody>
-      </table>
-    </div>`;
-}
-
-async function adminRestorePatient(pid, name) {
+async function adminRestorePatient(pid) {
   const res = await api(`/api/admin/patients/${pid}/restore`, 'POST');
-  if (res.ok) {
-    const card = document.getElementById(`trashCard_${pid}`);
-    if (card) card.remove();
-    showToast(`${name} restauré`, 'success');
-  } else {
-    showToast(res.error || 'Erreur', 'error');
+  if (!res.ok) { toast(res.error || "Le dossier n'a pas pu être restauré.", 'error'); return; }
+  toast('Dossier restauré');
+  showView(currentView);
+}
+
+// ── Sécurité ──
+const _SEC_LABELS = {   // [libellé, gravité]
+  login_failed: ['Mot de passe refusé', 'warn'], login_totp_failed: ['Code de vérification refusé', 'warn'], login_backup_code_used: ['Code de secours utilisé', 'info'],
+  login_trusted_device: ['Connexion depuis un appareil reconnu', 'off'], totp_regen_failed: ['Création de codes de secours refusée', 'warn'], totp_backup_codes_regenerated: ['Codes de secours renouvelés', 'info'],
+  admin_password_reset: ['Mot de passe remplacé par un administrateur', 'info'], admin_user_deleted: ['Compte supprimé', 'info'], admin_account_deactivated: ['Compte désactivé', 'info'],
+  patient_deleted_gdpr: ['Patient supprimé (RGPD)', 'info'], GDPR_PURGE: ['Données effacées définitivement (RGPD)', 'info'], compte_verrouille: ['Compte verrouillé', 'alert'],
+};
+const _admDetail = e => String(e.detail || '').replace(/\bip=\S+\s*/g, '').trim();   // l'adresse a sa colonne
+function _admEventsTable(list, short, max = Infinity) {
+  // Les essais répétés d'un même compte tiennent sur une ligne.
+  const events = [];
+  for (const e of list) {
+    const last = events[events.length - 1];
+    if (last && last.action === e.action && last.actor === e.actor && last.ip_address === e.ip_address && last.created_at.slice(0, 10) === e.created_at.slice(0, 10) && _admDetail(last) === _admDetail(e)) last.n++;
+    else events.push({ ...e, n: 1 });
   }
+  return `<div class="table-wrap"><table class="table table-stack table-plain adm-table"><thead><tr><th scope="col">Date</th><th scope="col">Événement</th><th scope="col">Compte</th>${short ? '' : '<th scope="col">Adresse IP</th><th scope="col" class="col-wide">Détail</th>'}</tr></thead><tbody>${events.slice(0, max).map(e => {
+    const [label, cls] = _SEC_LABELS[e.action] || [e.action, 'off'];
+    return `<tr><td class="num" data-label="Date">${escH(fmtWhen(e.created_at))}</td><td data-label="Événement"><span class="status status-${cls}">${escH(label)}${e.n > 1 ? `, ${e.n} fois` : ''}</span></td><td data-label="Compte" class="wrap">${e.actor && e.actor !== '—' ? escH(e.actor) : _none}</td>${short ? '' : `<td class="num" data-label="Adresse IP">${escH(e.ip_address) || _none}</td><td data-label="Détail" class="wrap col-wide">${escH(_admDetail(e)) || _none}</td>`}</tr>`;
+  }).join('')}</tbody></table></div>`;
+}
+async function renderAdminSecurityEvents(c) {
+  const events = await api('/api/admin/security-events?limit=500');
+  const head = _admHead('Sécurité', 'Connexions refusées, comptes verrouillés, suppressions. 500 événements au plus, du plus récent au plus ancien.');
+  if (!Array.isArray(events)) { c.innerHTML = head + _admError(); return; }
+  const count = {};
+  events.forEach(e => { count[e.action] = (count[e.action] || 0) + 1; });
+  if (!count[_adm.sec]) _adm.sec = '';
+  c.innerHTML = head + (!events.length ? '<div class="empty"><h2 class="empty-title">Rien à signaler</h2><p class="empty-text">Les connexions refusées et les suppressions apparaîtront ici.</p></div>'
+    : `<div class="toolbar"><label class="sr-only" for="secFilter">Type d'événement</label><select class="input sec-filter" id="secFilter"><option value="">Tous les événements (${events.length})</option>${Object.entries(count).sort((a, b) => b[1] - a[1]).map(([a, n]) => `<option value="${escA(a)}"${a === _adm.sec ? ' selected' : ''}>${escH((_SEC_LABELS[a] || [a])[0])} (${n})</option>`).join('')}</select></div><div id="secList"></div>`);
+  if (!events.length) return;
+  const draw = () => { _byId('secList').innerHTML = _admEventsTable(events.filter(e => !_adm.sec || e.action === _adm.sec)); };
+  _byId('secFilter').onchange = e => { _adm.sec = e.target.value; draw(); };
+  draw();
 }

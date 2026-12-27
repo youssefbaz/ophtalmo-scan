@@ -1,7 +1,7 @@
 import uuid, json
 from flask import Blueprint, request, jsonify
 from werkzeug.security import generate_password_hash
-from database import get_db, current_user, add_notif, next_medecin_code, log_audit
+from database import get_db, current_user, add_notif, next_medecin_code, log_audit, revoke_sessions
 from extensions import limiter
 from security_utils import validate_password, encrypt_patient_fields, sanitize, decrypt_field, get_client_ip, get_user_agent
 
@@ -93,7 +93,7 @@ def admin_validate(uid):
               user_id=admin['id'], detail=f"target={uid} username={row['username']}",
               ip_address=get_client_ip(), user_agent=get_user_agent())
     add_notif(db, "compte_valide",
-              f"✅ Compte validé : {u_prenom} {u_nom} ({row['username']})",
+              f"Compte validé : {u_prenom} {u_nom} ({row['username']})",
               "admin")
     db.commit()
 
@@ -133,7 +133,7 @@ def admin_deactivate(uid):
               ip_address=get_client_ip(), user_agent=get_user_agent())
     db.commit()
     add_notif(db, "compte_desactive",
-              f"🔒 Compte désactivé : {u_prenom} {u_nom} ({row['username']})",
+              f"Compte désactivé : {u_prenom} {u_nom} ({row['username']})",
               "admin")
     return jsonify({"ok": True})
 
@@ -154,7 +154,7 @@ def admin_activate(uid):
               ip_address=get_client_ip(), user_agent=get_user_agent())
     db.commit()
     add_notif(db, "compte_active",
-              f"🔓 Compte activé : {u_prenom} {u_nom} ({row['username']})",
+              f"Compte activé : {u_prenom} {u_nom} ({row['username']})",
               "admin")
     return jsonify({"ok": True})
 
@@ -181,7 +181,7 @@ def admin_unlock(uid):
               ip_address=get_client_ip(), user_agent=get_user_agent())
     db.commit()
     add_notif(db, "compte_deverrouille",
-              f"🔓 Compte déverrouillé : {u_prenom} {u_nom} ({row['username']})",
+              f"Compte déverrouillé : {u_prenom} {u_nom} ({row['username']})",
               "admin")
     return jsonify({"ok": True})
 
@@ -227,7 +227,7 @@ def admin_delete_user(uid):
         )
     db.commit()
     add_notif(db, "compte_supprime",
-              f"🗑️ Compte supprimé : {u_prenom} {u_nom} ({row['username']})",
+              f"Compte supprimé : {u_prenom} {u_nom} ({row['username']})",
               "admin")
     return jsonify({"ok": True})
 
@@ -259,6 +259,12 @@ def admin_update_user(uid):
     if not row:
         return jsonify({"error": "Utilisateur non trouvé"}), 404
     data = request.json or {}
+    if row["role"] == "patient":
+        # Patient names are stored encrypted in users, as in patients.
+        from security_utils import encrypt_field
+        for k in ("nom", "prenom"):
+            if k in data:
+                data[k] = encrypt_field(data[k] or "")
     db.execute(
         "UPDATE users SET nom=?,prenom=?,email=?,organisation=?,date_naissance=?,status=? WHERE id=?",
         (
@@ -295,6 +301,7 @@ def admin_reset_password(uid):
         return jsonify({"error": "Utilisateur non trouvé"}), 404
     db.execute("UPDATE users SET password_hash=? WHERE id=?",
                (generate_password_hash(new_pw), uid))
+    revoke_sessions(db, uid, keep_current=(uid == admin['id']))
     log_audit(db, 'admin_password_reset', 'users', uid,
               user_id=admin['id'], detail=f"target={uid}",
               ip_address=get_client_ip(), user_agent=get_user_agent())
@@ -334,6 +341,7 @@ def admin_security_events():
     events = []
     for r in rows:
         d = dict(r)
+        d['detail'] = decrypt_field(d['detail'] or '')
         # Look up username for the actor
         if d.get('user_id'):
             u_row = db.execute(
@@ -391,7 +399,7 @@ def admin_test_email():
         msg['From']    = from_
         msg['To']      = to
         body = ("<html><body style='font-family:Arial,sans-serif;padding:24px'>"
-                "<h2 style='color:#0e7a76'>Test SMTP réussi ✓</h2>"
+                "<h2 style='color:#0e7a76'>Test SMTP réussi</h2>"
                 "<p>La configuration email d'OphtalmoScan fonctionne correctement.</p>"
                 "<p style='color:#6b7280;font-size:12px'>— OphtalmoScan</p>"
                 "</body></html>")
@@ -445,7 +453,7 @@ def admin_create_medecin():
               ip_address=get_client_ip(), user_agent=get_user_agent())
     db.commit()
     add_notif(db, "medecin_cree",
-              f"👨‍⚕️ Nouveau médecin créé : Dr. {prenom} {nom} ({username}) — {mcode}",
+              f"Nouveau médecin créé : Dr {prenom} {nom} ({username}), code {mcode}",
               "admin")
     return jsonify({"ok": True, "id": uid, "username": username, "medecin_code": mcode}), 201
 

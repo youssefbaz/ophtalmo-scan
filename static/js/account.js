@@ -1,202 +1,89 @@
-// ─── CREDENTIALS DISPLAY HELPER ──────────────────────────────────────────────
-function _showCredentialsModal(fullName, creds, pid) {
-  const emailNote = creds.email_sent
-    ? '<div style="background:var(--teal-dim);border:1px solid var(--teal);border-radius:8px;padding:10px 14px;font-size:12px;color:var(--teal2);margin-top:12px">✉️ Les identifiants ont été envoyés par email au patient.</div>'
-    : '<div style="background:var(--amber-dim);border:1px solid var(--amber);border-radius:8px;padding:10px 14px;font-size:12px;color:var(--amber);margin-top:12px">⚠️ Aucun email envoyé (pas d\'adresse email ou SMTP non configuré). Communiquez ces identifiants manuellement.</div>';
-  showModal('Compte patient créé ✓', `
-    <div style="text-align:center;padding:8px 0 14px">
-      <div style="font-size:40px;margin-bottom:8px">✅</div>
-      <p style="color:var(--text2);font-size:13px;margin-bottom:16px">Compte créé pour <b>${fullName}</b></p>
-    </div>
-    <div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:16px;font-size:14px">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-        <span style="color:var(--text3)">Identifiant</span>
-        <span style="font-family:monospace;font-weight:600">${creds.username}</span>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
-        <span style="color:var(--text3)">Mot de passe</span>
-        <div style="display:flex;align-items:center;gap:8px">
-          <span style="font-family:monospace;font-weight:600" id="credPwDisplay">${creds.password}</span>
-          <button class="btn btn-ghost btn-sm" style="padding:3px 8px;font-size:11px"
-            onclick="navigator.clipboard.writeText('${creds.password}');this.textContent='✓'">📋</button>
-        </div>
-      </div>
-    </div>
-    ${emailNote}
-  `, () => { closeModal(); if(pid) loadPatient(pid); }, true);
+// ─── COMPTES PATIENTS : accès, invitation, identifiants, rappels ──────────────
+
+async function copyText(text, btn) {
+  try { await navigator.clipboard.writeText(text); }
+  catch {   // presse-papiers indisponible hors HTTPS
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.className = 'sr-only';
+    (btn?.closest('.modal') || document.body).appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (!ok) { toast('La copie a échoué. Sélectionnez le texte à la main.', 'error'); return false; }
+  }
+  if (btn) {
+    const before = btn.innerHTML;
+    btn.innerHTML = `${icon('check', 14)}Copié`;
+    setTimeout(() => { if (btn.isConnected) btn.innerHTML = before; }, 1800);
+  }
+  return true;
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-copy]');
+  if (b) copyText(b.dataset.copy, b);
+});
+
+/** Identifiant et mot de passe à transmettre, avec un bouton Copier par ligne. */
+function credentialsHTML(username, password) {
+  const row = (label, v) => `<dt>${label}</dt><dd>${escH(v)}</dd><button type="button" class="btn btn-sm" data-copy="${escA(v)}" aria-label="Copier : ${label.toLowerCase()}">${icon('copy', 14)}Copier</button>`;
+  return `<dl class="cred">${row('Identifiant', username)}${row('Mot de passe', password)}</dl>`;
 }
 
-// ─── PATIENT ACCOUNT CREATION ──────────────────────────────────────────────
+function _showCredentialsModal(fullName, creds, pid) {
+  showModal('Accès créé', `
+    <p>${escH(fullName)} peut maintenant se connecter.</p>
+    ${credentialsHTML(creds.username, creds.password)}
+    ${creds.email_sent
+      ? `<div class="notice notice-ok">${icon('mail')}<div>Ces identifiants ont été envoyés au patient par e-mail.</div></div>`
+      : `<div class="notice notice-warn">${icon('alert')}<div><strong>Aucun e-mail n'est parti.</strong> Donnez ces identifiants au patient. Le mot de passe ne sera plus affiché.</div></div>`}`,
+    () => { closeModal(); if (pid) loadPatient(pid); }, { confirmLabel: pid ? 'Ouvrir le dossier' : 'Terminer', cancelLabel: 'Fermer' });
+}
 
 async function sendPatientInvite(pid) {
   const res = await api(`/api/patients/${pid}/send-invite`, 'POST');
-  if (res.ok) {
-    alert('📧 Lien d\'inscription envoyé par email.');
-  } else {
-    alert(res.error || 'Erreur lors de l\'envoi du lien.');
-  }
+  if (!res.ok) { toast(res.error || "L'invitation n'a pas pu être envoyée.", 'error'); return; }
+  if (res.email_sent) { toast('Invitation envoyée par e-mail. Le lien est valable 72 heures.'); return; }
+  showModal("L'e-mail n'est pas parti", `<p class="help-lead">Donnez ce lien au patient. Il est valable 72 heures et sert une seule fois.</p>
+    <div class="field"><label class="field-label" for="inviteUrl">Lien d'inscription</label><input class="input" id="inviteUrl" readonly value="${escA(res.invite_url)}"></div><button type="button" class="btn" data-copy="${escA(res.invite_url)}">${icon('copy', 15)}Copier le lien</button>`);
 }
 
-async function openCreateAccount(pid, fullName, patientEmail) {
-  const sugUser = 'patient.' + fullName.toLowerCase().replace(/\s+/g,'.').replace(/[^a-z0-9.]/g,'');
-  const sugPass = Math.random().toString(36).slice(2,10) + Math.random().toString(36).slice(2,6);
-  showModal('Créer un compte patient', `
-    <p style="font-size:13px;color:var(--text2);margin-bottom:14px">
-      Un compte permettra à <b>${fullName}</b> de consulter ses données et poser des questions depuis l'application.
-    </p>
-    <div class="form-group">
-      <label class="lbl">Email * <span style="font-size:11px;color:var(--text2)">(les identifiants seront envoyés à cette adresse)</span></label>
-      <input id="acc-email" class="input" type="email" placeholder="patient@email.com" value="${escH(patientEmail||'')}" required>
-    </div>
-    <div class="form-group">
-      <label class="lbl">Nom d'utilisateur</label>
-      <input id="acc-user" class="input" value="${sugUser}">
-    </div>
-    <div class="form-group">
-      <label class="lbl">Mot de passe</label>
-      <div style="display:flex;gap:8px">
-        <input id="acc-pass" class="input" value="${sugPass}">
-        <button class="btn btn-ghost btn-sm" onclick="document.getElementById('acc-pass').select();document.execCommand('copy');this.textContent='✓ Copié'" style="white-space:nowrap">📋 Copier</button>
-      </div>
-    </div>
-  `, async () => {
-    const email = document.getElementById('acc-email').value.trim();
-    if (!email || !email.includes('@')) {
-      showToast('L\'adresse email est obligatoire.', 'error'); return false;
-    }
-    const res = await api(`/api/patients/${pid}/create-account`, 'POST', {
-      username: document.getElementById('acc-user').value.trim(),
-      password: document.getElementById('acc-pass').value.trim(),
-      email
-    });
-    if (res.ok) {
-      closeModal();
-      _showCredentialsModal(fullName, res, pid);
-    } else {
-      showToast(res.error || 'Erreur création compte', 'error');
-    }
-  });
+/** Mot de passe provisoire conforme aux règles du serveur, sans caractères ambigus. */
+function generatePassword() {
+  const sets = ['ABCDEFGHJKMNPQRSTUVWXYZ', 'abcdefghjkmnpqrstuvwxyz', '23456789', '!?-@'];
+  const rnd = n => { const a = new Uint32Array(1); crypto.getRandomValues(a); return a[0] % n; };
+  const out = sets.map(s => s[rnd(s.length)]);
+  while (out.length < 14) { const s = sets[rnd(3)]; out.push(s[rnd(s.length)]); }
+  for (let i = out.length - 1; i > 0; i--) { const j = rnd(i + 1); [out[i], out[j]] = [out[j], out[i]]; }
+  return out.join('');
 }
 
-// ─── SMS REMINDERS ─────────────────────────────────────────────────────────
-
+function openCreateAccount(pid, fullName, patientEmail) {
+  const slug = _norm(fullName).replace(/[^a-z0-9 ]/g, '').trim().replace(/ +/g, '.');
+  showModal('Créer un accès patient', `
+    <p class="help-lead">${escH(fullName)} pourra voir ses rendez-vous et ses documents, et vous écrire.</p>
+    <div class="field" id="accEmailField"><label class="field-label" for="acc-email">E-mail du patient</label><input class="input" id="acc-email" type="email" value="${escA(patientEmail)}"><p class="field-hint">Les identifiants partent à cette adresse.</p><p class="field-error">${icon('alert', 14)}Entrez une adresse e-mail valide.</p></div>
+    <div class="field" id="accUserField"><label class="field-label" for="acc-user">Identifiant</label><input class="input" id="acc-user" value="${escA('patient.' + slug)}" autocomplete="off" autocapitalize="none" spellcheck="false"><p class="field-error">${icon('alert', 14)}3 caractères au moins.</p></div>
+    <div class="field"><label class="field-label" for="acc-pass">Mot de passe</label><input class="input" id="acc-pass" value="${escA(generatePassword())}" autocomplete="off" data-pw-rules="accPwHint"><p class="field-hint" id="accPwHint"></p></div>`,
+  async () => {
+    const email = _byId('acc-email').value.trim(), username = _byId('acc-user').value.trim(), password = _byId('acc-pass').value.trim();
+    const badMail = !/^\S+@\S+\.\S+$/.test(email), badUser = username.length < 3;
+    _byId('accEmailField').classList.toggle('has-error', badMail);
+    _byId('accUserField').classList.toggle('has-error', badUser);
+    if (badMail || badUser) { _byId(badMail ? 'acc-email' : 'acc-user').focus(); return; }
+    if (_pwMissing(password).length) { _byId('acc-pass').focus(); return; }
+    const res = await api(`/api/patients/${pid}/create-account`, 'POST', { username, password, email });
+    if (!res.ok) { toast(res.error || "L'accès n'a pas pu être créé.", 'error'); return; }
+    closeModal();
+    _showCredentialsModal(fullName, res, pid);
+  }, { confirmLabel: "Créer l'accès" });
+  _drawPwHint(_byId('acc-pass'));
+}
 
 async function triggerEmailReminders() {
-  if (!confirm('Envoyer les rappels email pour les RDV de demain ?')) return;
+  if (!await confirmDialog({ title: 'Envoyer les rappels de demain ?', body: "Chaque patient attendu demain reçoit un e-mail avec la date et l'heure. Ceux qui l'ont déjà reçu n'en reçoivent pas un deuxième.", confirmLabel: 'Envoyer les rappels' })) return;
   const res = await api('/api/email/send-reminders', 'POST');
-  if (res.ok) alert(`${res.sent} rappel(s) email envoyé(s).`);
-  else alert(res.error || 'Erreur envoi email');
+  if (!res.ok) { toast(res.error || "Les rappels n'ont pas pu être envoyés.", 'error'); return; }
+  const n = k => `${k} rappel${k > 1 ? 's' : ''}`;
+  if (res.failed) toast(`${n(res.failed)} non envoyé${res.failed > 1 ? 's' : ''}${res.sent ? `, ${n(res.sent)} envoyé${res.sent > 1 ? 's' : ''}` : ''}. Réessayez plus tard.`, 'error');
+  else toast(res.sent ? `${n(res.sent)} envoyé${res.sent > 1 ? 's' : ''}` : 'Aucun rappel à envoyer pour demain', res.sent ? 'success' : 'info');
 }
-
-// ─── TODAY / SALLE D'ATTENTE ──────────────────────────────────────────────────
-
-async function _updateTodayBadge() {
-  const rdvs = await api('/api/rdv');
-  const today = new Date().toISOString().slice(0,10);
-  const count = rdvs.filter(r => r.date === today && r.statut !== 'annulé').length;
-  const btn   = document.getElementById('navToday');
-  if (!btn) return;
-  const existing = btn.querySelector('.nb');
-  if (existing) existing.remove();
-  if (count > 0) {
-    const badge = document.createElement('span');
-    badge.className = 'nb amber';
-    badge.textContent = count;
-    btn.appendChild(badge);
-  }
-}
-
-async function renderTodayView(c) {
-  const rdvs = await api('/api/rdv');
-  const today = new Date().toISOString().slice(0,10);
-  const now   = new Date().toTimeString().slice(0,5);
-  const todayRdvs = rdvs.filter(r => r.date === today).sort((a,b) => a.heure.localeCompare(b.heure));
-
-  const done      = todayRdvs.filter(r => r.statut === 'terminé').length;
-  const enCours   = todayRdvs.filter(r => r.statut === 'en_cours').length;
-  const arrive    = todayRdvs.filter(r => r.statut === 'arrivé').length;
-  const restants  = todayRdvs.filter(r => !['terminé','annulé'].includes(r.statut)).length;
-
-  const statutBadge = s => {
-    const map = {
-      'confirmé':  ['badge-teal',  'Confirmé'],
-      'programmé': ['badge-teal',  'Programmé'],
-      'en_attente':['badge-amber', 'En attente'],
-      'arrivé':    ['', 'Arrivé'],
-      'en_cours':  ['badge-amber', 'En consultation'],
-      'terminé':   ['badge-green', 'Terminé'],
-      'annulé':    ['badge-red',   'Annulé'],
-    };
-    const [cls, label] = map[s] || ['', s];
-    return `<span class="badge ${cls}" style="${s==='arrivé'?'background:var(--color-blue-bg);color:var(--color-blue);border-color:rgba(59,130,246,.35)':''}">${label}</span>`;
-  };
-
-  const checkinButtons = r => {
-    const btns = [];
-    if (!['terminé','annulé'].includes(r.statut)) {
-      if (r.statut !== 'arrivé'   && r.statut !== 'en_cours') btns.push(`<button class="btn btn-ghost btn-sm" style="font-size:11px;color:var(--color-blue)" onclick="setCheckin('${r.id}','arrivé')">✓ Arrivé</button>`);
-      if (r.statut !== 'en_cours' && r.statut !== 'terminé')   btns.push(`<button class="btn btn-amber btn-sm" style="font-size:11px" onclick="setCheckin('${r.id}','en_cours')">▶ En cours</button>`);
-      btns.push(`<button class="btn btn-primary btn-sm" style="font-size:11px" onclick="setCheckin('${r.id}','terminé')">✓ Terminé</button>`);
-    }
-    btns.push(`<button class="btn btn-ghost btn-sm" style="font-size:11px" onclick="openEditRdvModal('${r.id}')">✏</button>`);
-    btns.push(`<button class="btn btn-ghost btn-sm" style="font-size:11px;opacity:.5" onclick="deleteRdv('${r.id}')">🗑</button>`);
-    return btns.join('');
-  };
-
-  const cardClass = r => {
-    if (r.statut === 'terminé') return 'checkin-card statut-termine';
-    if (r.statut === 'en_cours') return 'checkin-card statut-en_cours';
-    if (r.statut === 'arrivé') return 'checkin-card statut-arrive';
-    if (r.statut === 'annulé') return 'checkin-card statut-annule';
-    return 'checkin-card';
-  };
-
-  c.innerHTML = `
-    <div style="margin-bottom:18px">
-      <div style="font-size:13px;color:var(--text2);margin-bottom:12px">
-        ${new Date().toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long',year:'numeric'}).toUpperCase()}
-      </div>
-      <div class="grid-4" style="margin-bottom:0">
-        <div class="stat-card teal"><div class="stat-label">Total aujourd'hui</div><div class="stat-value">${todayRdvs.length}</div></div>
-        <div class="stat-card blue"><div class="stat-label">Restants</div><div class="stat-value">${restants}</div></div>
-        <div class="stat-card amber"><div class="stat-label">En cours</div><div class="stat-value">${enCours + arrive}</div></div>
-        <div class="stat-card" style="--teal:var(--green)"><div class="stat-label">Terminés</div><div class="stat-value" style="color:var(--green)">${done}</div></div>
-      </div>
-    </div>
-
-    <div style="display:flex;gap:8px;margin-bottom:18px;flex-wrap:wrap">
-      <button class="btn btn-primary btn-sm" onclick="openAddRdv(null)">+ Nouveau RDV</button>
-      <button class="btn btn-ghost btn-sm" onclick="triggerEmailReminders()" title="Rappels email demain">📧 Email demain</button>
-      <button class="btn btn-ghost btn-sm" onclick="renderTodayView(document.getElementById('mainContent'))" title="Actualiser">↺ Actualiser</button>
-    </div>
-
-    ${todayRdvs.length === 0 ?
-      '<div style="color:var(--text3);text-align:center;padding:60px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius)"><div style="font-size:40px;margin-bottom:12px">🏥</div><div>Aucun rendez-vous aujourd\'hui</div></div>' :
-      todayRdvs.map(r => {
-        const isPast = r.heure < now && !['terminé','en_cours'].includes(r.statut);
-        return `
-        <div class="${cardClass(r)}">
-          <div class="checkin-time ${r.heure < now ? 'past' : ''}">${r.heure}</div>
-          <div style="flex:1;min-width:0;cursor:pointer" onclick="loadPatient('${r.patient_id}')">
-            <div style="font-size:14px;font-weight:600;color:var(--text)">${r.urgent?'🚨 ':''}${r.patient_prenom||''} ${r.patient_nom||''}</div>
-            <div style="font-size:12px;color:var(--text2);margin-top:2px">${_normRdvType(r.type)} · ${r.medecin}</div>
-            ${r.notes ? `<div style="font-size:11px;color:var(--text3);margin-top:2px">📝 ${escH(r.notes)}</div>` : ''}
-          </div>
-          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
-            ${statutBadge(r.statut)}
-            ${isPast && r.statut !== 'terminé' ? '<span style="font-size:10px;color:var(--amber)">⚠ En retard</span>' : ''}
-            <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end">${checkinButtons(r)}</div>
-          </div>
-        </div>`;
-      }).join('')
-    }`;
-}
-
-async function setCheckin(rdvId, statut) {
-  const res = await api(`/api/rdv/${rdvId}`, 'PUT', {statut});
-  if (res.ok) {
-    renderTodayView(document.getElementById('mainContent'));
-    _updateTodayBadge();
-  }
-}
-

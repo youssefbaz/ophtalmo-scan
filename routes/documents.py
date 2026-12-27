@@ -1,13 +1,39 @@
 import uuid, datetime, json, logging, threading, base64, io, os
-from flask import Blueprint, request, jsonify, current_app
-from database import get_db, current_user, add_notif, require_role, audit_read, medecin_can_access_patient
+from flask import Blueprint, Response, request, jsonify, current_app
+from database import get_db, current_user, add_notif, require_role, audit_read, log_audit, medecin_can_access_patient
 from llm import call_llm, LLMUnavailableError, SYSTEM_OPHTHALMO, SYSTEM_IMAGE_ANALYSIS
-from security_utils import decrypt_patient, encrypt_field, decrypt_field, decrypt_clinical
+from security_utils import decrypt_patient, encrypt_field, decrypt_field, decrypt_clinical, sanitize
+from routes.patients_helpers import DOC_COLS, HIST_ORDER, _doc_dict, doc_for
 from extensions import limiter
 
 logger = logging.getLogger(__name__)
 
 bp = Blueprint('documents', __name__)
+
+_EYES = ('', 'OD', 'OG', 'ODG')
+
+
+def _check_eye(value):
+    """Return (oeil, error)."""
+    eye = str(value or '').strip().upper()
+    return (eye, None) if eye in _EYES else (None, "Œil invalide (OD, OG, ODG ou vide).")
+
+
+def _check_exam_date(value):
+    """Return (date, error). A real calendar date, not in the future; one day of slack for time zones."""
+    try:
+        d = datetime.datetime.strptime(str(value).strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None, "Date d'examen invalide (AAAA-MM-JJ attendu)."
+    if d.year < 1900 or d > datetime.date.today() + datetime.timedelta(days=1):
+        return None, "La date d'examen ne peut pas être dans le futur."
+    return d.isoformat(), None
+
+
+def _upload_limit():
+    """One exam is often four pictures or more: a doctor needs more room than a patient."""
+    u = current_user()
+    return "300 per hour; 40 per minute" if u and u['role'] == 'medecin' else "30 per hour; 5 per minute"
 
 # Directory for encrypted image files — keeps images out of SQLite
 _DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'uploads', 'documents')
@@ -137,7 +163,7 @@ def _analyze_in_background(app, doc_id: str, prompt: str, image_b64):
                 analysis = call_llm(prompt, SYSTEM_IMAGE_ANALYSIS if image_b64 else SYSTEM_OPHTHALMO,
                                     image_b64=image_b64, max_tokens=1200)
                 db.execute(
-                    "UPDATE documents SET analyse_ia=?, valide=1, analysis_status='done' WHERE id=?",
+                    "UPDATE documents SET analyse_ia=?, analysis_status='done' WHERE id=?",
                     (analysis, doc_id)
                 )
                 db.commit()
@@ -151,7 +177,7 @@ def _analyze_in_background(app, doc_id: str, prompt: str, image_b64):
                     db.execute(
                         "UPDATE documents SET analysis_status=?, analyse_ia=? WHERE id=?",
                         ('failed_perm',
-                         "⚠️ Analyse échouée (vérifiez vos clés API).",
+                         "Analyse échouée (vérifiez vos clés API).",
                          doc_id)
                     )
                     db.commit()
@@ -178,7 +204,7 @@ def _analyze_in_background(app, doc_id: str, prompt: str, image_b64):
         if isinstance(last_err, LLMUnavailableError):
             db.execute(
                 "UPDATE documents SET analysis_status='failed_temp', analyse_ia=? WHERE id=?",
-                ("⚠️ Analyse échouée après plusieurs tentatives — réessayez plus tard.", doc_id)
+                ("Analyse échouée après plusieurs tentatives. Réessayez plus tard.", doc_id)
             )
         else:
             db.execute(
@@ -188,7 +214,7 @@ def _analyze_in_background(app, doc_id: str, prompt: str, image_b64):
 
 
 @bp.route('/api/patients/<pid>/upload', methods=['POST'])
-@limiter.limit("30 per hour; 5 per minute")
+@limiter.limit(_upload_limit)
 def upload_document(pid):
     u = current_user()
     if not u:
@@ -214,7 +240,15 @@ def upload_document(pid):
         upload_file = None
 
     doc_id     = "DOC" + str(uuid.uuid4())[:6].upper()
-    doc_type   = data.get('type', 'Document')
+    doc_type   = sanitize(data.get('type') or 'Document', max_len=120)
+    eye, err   = _check_eye(data.get('oeil'))
+    if err:
+        return jsonify({"error": err}), 400
+    exam_date  = datetime.date.today().isoformat()
+    if data.get('date'):
+        exam_date, err = _check_exam_date(data.get('date'))
+        if err:
+            return jsonify({"error": err}), 400
     source     = 'imagerie' if u['role'] != 'patient' else 'document'
     target_mid = data.get('medecin_id', '') or ''  # doctor this upload is directed to
 
@@ -265,6 +299,7 @@ def upload_document(pid):
     # — _load_image_b64 expects it) so multipart payloads get re-encoded here.
     # Compression only runs for raster images; PDFs and DICOMs are stored as-is.
     stored_image_path = ''
+    stored_mime = ''
     if raw_bytes is not None:
         raw_image = base64.b64encode(raw_bytes).decode('ascii')
     if raw_image:
@@ -272,19 +307,20 @@ def upload_document(pid):
         payload = _compress_image(raw_image) if compressible else raw_image
         try:
             stored_image_path = _save_image_file(doc_id, payload)
+            stored_mime = _detect_upload_mime(payload) or ''  # compression may turn a PNG into a JPEG
         except Exception as _ie:
             logger.error("Upload file save failed for %s: %s", doc_id, _ie)
             return jsonify({"error": "Erreur lors de l'enregistrement du fichier"}), 500
 
     try:
         db.execute(
-            "INSERT INTO documents (id,patient_id,type,date,description,uploaded_by,valide,image_b64,image_path,source,medecin_id) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO documents (id,patient_id,type,date,description,uploaded_by,valide,image_b64,image_path,source,medecin_id,oeil,mime) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (doc_id, pid, doc_type,
-             datetime.datetime.now().strftime("%Y-%m-%d"),
+             exam_date,
              data.get('description',''), u['role'],
              1 if u['role'] == 'medecin' else 0,
-             '', stored_image_path, source, target_mid)
+             '', stored_image_path, source, target_mid, eye, stored_mime)
         )
         db.commit()
     except Exception as _db_err:
@@ -297,7 +333,7 @@ def upload_document(pid):
 
     if u['role'] == 'patient':
         add_notif(db, "document_uploaded",
-                  f"📎 {p['prenom']} {p['nom']} a uploadé : {doc_type}",
+                  f"{p['prenom']} {p['nom']} a uploadé : {doc_type}",
                   "patient", pid, {"doc_id": doc_id},
                   medecin_id=target_mid or None)
 
@@ -315,28 +351,13 @@ def get_documents(pid):
     if u['role'] == 'medecin' and not medecin_can_access_patient(db, u['id'], pid):
         return jsonify({"error": "Accès refusé"}), 403
 
-    _has_image_expr = (
-        "(CASE WHEN (image_b64 != '' AND image_b64 IS NOT NULL) "
-        "OR (image_path != '' AND image_path IS NOT NULL) THEN 1 ELSE 0 END) AS has_image"
-    )
+    where, params = "patient_id=? AND source='document' AND deleted=0", [pid]
     if u['role'] == 'medecin':
-        # Show documents explicitly directed to this doctor, plus legacy docs with no medecin_id
-        rows = db.execute(
-            f"SELECT id,patient_id,type,date,description,uploaded_by,valide,notes,analyse_ia,source,deleted,deleted_at,medecin_id,"
-            f"{_has_image_expr} "
-            "FROM documents WHERE patient_id=? AND source='document' AND deleted=0 "
-            "AND (medecin_id=? OR medecin_id='' OR medecin_id IS NULL) "
-            "ORDER BY date DESC",
-            (pid, u['id'])
-        ).fetchall()
-    else:
-        rows = db.execute(
-            f"SELECT id,patient_id,type,date,description,uploaded_by,valide,notes,analyse_ia,source,deleted,deleted_at,medecin_id,"
-            f"{_has_image_expr} "
-            "FROM documents WHERE patient_id=? AND source='document' AND deleted=0 ORDER BY date DESC",
-            (pid,)
-        ).fetchall()
-    return jsonify([dict(r) for r in rows])
+        # Documents explicitly directed to this doctor, plus legacy docs with no medecin_id
+        where += " AND (medecin_id=? OR medecin_id='' OR medecin_id IS NULL)"
+        params.append(u['id'])
+    rows = db.execute(f"SELECT {DOC_COLS} FROM documents WHERE {where} ORDER BY date DESC", params).fetchall()
+    return jsonify([doc_for(u, _doc_dict(r)) for r in rows])
 
 
 @bp.route('/api/patients/<pid>/documents/deleted', methods=['GET'])
@@ -348,35 +369,96 @@ def get_deleted_documents(pid):
     if not medecin_can_access_patient(db, u['id'], pid):
         return jsonify([]), 403
     rows = db.execute(
-        "SELECT id,patient_id,type,date,description,uploaded_by,valide,notes,analyse_ia,source,deleted,deleted_at,"
-        "(CASE WHEN (image_b64 != '' AND image_b64 IS NOT NULL) "
-        "OR (image_path != '' AND image_path IS NOT NULL) THEN 1 ELSE 0 END) AS has_image "
-        "FROM documents WHERE patient_id=? AND deleted=1 ORDER BY deleted_at DESC",
-        (pid,)
+        f"SELECT {DOC_COLS} FROM documents WHERE patient_id=? AND deleted=1 ORDER BY deleted_at DESC", (pid,)
     ).fetchall()
-    return jsonify([dict(r) for r in rows])
+    return jsonify([_doc_dict(r) for r in rows])
+
+
+def _readable_document(pid, doc_id):
+    """Access check shared by the JSON and the binary endpoints. Return (row, error_response)."""
+    u = current_user()
+    if not u:
+        return None, (jsonify({}), 401)
+    if u['role'] == 'patient' and u.get('patient_id') != pid:
+        return None, (jsonify({"error": "Accès refusé"}), 403)
+    db = get_db()
+    if u['role'] == 'medecin' and not medecin_can_access_patient(db, u['id'], pid):
+        return None, (jsonify({"error": "Accès refusé"}), 403)
+    row = db.execute("SELECT * FROM documents WHERE id=? AND patient_id=?", (doc_id, pid)).fetchone()
+    return (dict(row), None) if row else (None, (jsonify({}), 404))
 
 
 @bp.route('/api/patients/<pid>/documents/<doc_id>', methods=['GET'])
 def get_document(pid, doc_id):
-    u = current_user()
-    if not u:
-        return jsonify({}), 401
-    if u['role'] == 'patient' and u.get('patient_id') != pid:
-        return jsonify({"error": "Accès refusé"}), 403
-    db = get_db()
-    if u['role'] == 'medecin' and not medecin_can_access_patient(db, u['id'], pid):
-        return jsonify({"error": "Accès refusé"}), 403
-    row = db.execute(
-        "SELECT * FROM documents WHERE id=? AND patient_id=?", (doc_id, pid)
-    ).fetchone()
-    if not row:
-        return jsonify({}), 404
-    result = dict(row)
+    result, err = _readable_document(pid, doc_id)
+    if err:
+        return err
     # Load image from encrypted file when available (backward-compatible with legacy image_b64)
     result['image_b64'] = _load_image_b64(result)
-    audit_read(db, 'documents', doc_id, pid)
+    result['has_image'] = bool(result['image_b64'])
+    result.pop('image_path', None)
+    doc_for(current_user(), result)
+    audit_read(get_db(), 'documents', doc_id, pid)
+    get_db().commit()
     return jsonify(result)
+
+
+@bp.route('/api/patients/<pid>/documents/<doc_id>/image', methods=['GET'])
+@limiter.limit("600 per minute")
+def get_document_image(pid, doc_id):
+    """The file itself, for <img src>. A browser may keep its own copy but must ask
+    again before every use (no-cache + ETag), so nothing is readable after logout and
+    no shared cache stores it. Files never change once stored, so the id is the tag."""
+    doc, err = _readable_document(pid, doc_id)
+    if err:
+        err[0].headers['Cache-Control'] = 'no-store'
+        return err
+    headers = {'Cache-Control': 'private, no-cache', 'Vary': 'Cookie', 'X-Content-Type-Options': 'nosniff'}
+    if request.if_none_match.contains(doc_id):
+        resp = Response(status=304, headers=headers)
+        resp.set_etag(doc_id)
+        return resp
+    try:
+        raw = base64.b64decode(_load_image_b64(doc))
+    except Exception:
+        raw = b''
+    mime = _detect_mime_bytes(raw[:256])
+    if not mime:
+        return jsonify({"error": "Aucun fichier pour ce document"}), 404
+    audit_read(get_db(), 'documents', doc_id, pid)
+    get_db().commit()
+    ext = {'image/jpeg': 'jpg', 'application/dicom': 'dcm'}.get(mime, mime.split('/')[1])
+    disposition = 'attachment' if mime == 'application/dicom' or request.args.get('download') else 'inline'
+    headers['Content-Disposition'] = f'{disposition}; filename="{doc_id}.{ext}"'
+    resp = Response(raw, mimetype=mime, headers=headers)
+    resp.set_etag(doc_id)
+    return resp
+
+
+@bp.route('/api/patients/<pid>/documents/<doc_id>', methods=['PUT'])
+@require_role('medecin')
+def update_document(pid, doc_id):
+    """Correct the eye, exam date, type or description of a document (doctor only)."""
+    doc, err = _readable_document(pid, doc_id)
+    if err:
+        return err
+    data = request.json or {}
+    eye, err = _check_eye(data.get('oeil', doc.get('oeil')))
+    if err:
+        return jsonify({"error": err}), 400
+    exam_date = doc['date']
+    if 'date' in data:
+        exam_date, err = _check_exam_date(data['date'])
+        if err:
+            return jsonify({"error": err}), 400
+    doc_type = sanitize(data.get('type') or doc['type'], max_len=120)
+    description = sanitize(data.get('description', doc['description'] or ''), max_len=500)
+    db = get_db()
+    db.execute("UPDATE documents SET oeil=?, date=?, type=?, description=? WHERE id=? AND patient_id=?",
+               (eye, exam_date, doc_type, description, doc_id, pid))
+    log_audit(db, 'UPDATE', 'documents', doc_id, current_user()['id'], pid, f"oeil={eye} date={exam_date}")
+    db.commit()
+    return jsonify({"ok": True})
 
 
 @bp.route('/api/patients/<pid>/documents/<doc_id>/analyze', methods=['POST'])
@@ -427,7 +509,7 @@ def analyze_document(pid, doc_id):
     antecedents = json.loads(p.get('antecedents') or '[]')
     age = datetime.datetime.now().year - int(p['ddn'][:4]) if (p.get('ddn') and p['ddn'][:4].isdigit()) else 0
     safe_antecedents = ', '.join(_safe_llm(a, 80) for a in antecedents) or 'aucun renseigné'
-    context = (f"Patient : {_safe_llm(p.get('prenom'), 60)} {_safe_llm(p.get('nom'), 60)}, {age} ans. "
+    context = (f"Patient de {age} ans. "
                f"Antécédents : {safe_antecedents}")
     uploader = "le patient" if doc['uploaded_by'] == 'patient' else "le médecin"
 
@@ -569,7 +651,7 @@ def consultation_summary(pid):
     else:
         h_row = db.execute(
             "SELECT * FROM historique WHERE patient_id=? AND (deleted IS NULL OR deleted=0) "
-            "ORDER BY date DESC LIMIT 1", (pid,)
+            f"ORDER BY {HIST_ORDER} LIMIT 1", (pid,)
         ).fetchone()
 
     if not h_row:
@@ -598,8 +680,8 @@ def consultation_summary(pid):
     prompt = (
         "Génère un compte-rendu de consultation ophtalmologique structuré et professionnel "
         "à partir des données cliniques suivantes (données issues du dossier médical) :\n\n"
+        # The name never leaves the server; the printed report adds it.
         f"[DONNÉES PATIENT]\n"
-        f"Nom : {_safe(p.get('prenom'), 60)} {_safe(p.get('nom'), 60)}\n"
         f"Age : {age} ans\n"
         f"Sexe : {_safe(p.get('sexe'), 20)}\n"
         f"Antécédents : {safe_antecedents}\n"

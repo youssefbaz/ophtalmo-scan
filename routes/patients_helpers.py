@@ -7,7 +7,7 @@ circular imports. All patient route modules import from here.
 import re, uuid, calendar, datetime, json, logging
 from flask import abort
 from database import get_db
-from security_utils import (decrypt_patient, decrypt_field,
+from security_utils import (decrypt_patient, decrypt_field, encrypt_field,
                              decrypt_clinical, decrypt_ordonnance_fields,
                              decrypt_question_fields)
 
@@ -38,9 +38,55 @@ def _assert_owns_patient(db, u, pid):
     # patients are checked separately at the route level (patient_id match)
 
 
+# Latest visit first. Two visits can share a date (before and after an injection):
+# the order they were entered decides. Use it wherever "the last visit" is meant.
+HIST_ORDER = "date DESC, created_at DESC, id DESC"
+
+
+# ─── DOCUMENTS ─────────────────────────────────────────────────────────────────
+
+# Columns of a document that may leave the server. image_path (a server path) and
+# image_b64 (the picture itself) never do; has_image covers both storages.
+DOC_COLS = (
+    "id, patient_id, type, date, description, uploaded_by, valide, notes, analyse_ia, analysis_status, "
+    "source, medecin_id, oeil, mime, deleted, deleted_at, "
+    "(CASE WHEN COALESCE(image_b64, '') != '' OR COALESCE(image_path, '') != '' THEN 1 ELSE 0 END) AS has_image"
+)
+
+
+def _doc_dict(row):
+    d = dict(row)
+    d['has_image'] = bool(d['has_image'])
+    d['oeil'] = d.get('oeil') or ''
+    d['mime'] = d.get('mime') or ''
+    return d
+
+
+def doc_for(u, d):
+    """A document as this user may see it. The AI draft and the notes are written for the
+    doctor: a patient never receives them."""
+    if u['role'] == 'patient':
+        for k in ('analyse_ia', 'analysis_status', 'notes'):
+            d.pop(k, None)
+    return d
+
+
+def patient_view(p, u):
+    """The file as the patient may see it: no clinical notes, no diagnosis draft, no AI text."""
+    v = dict(p)
+    v['historique'] = [{k: h.get(k) or '' for k in ('date', 'motif', 'traitement', 'acuite_od', 'acuite_og')} for h in p['historique']]
+    v['imagerie']   = [doc_for(u, dict(d)) for d in p['imagerie']]
+    v['documents']  = [doc_for(u, dict(d)) for d in p['documents']]
+    v['questions']  = [{k: x for k, x in q.items() if k != 'reponse_ia'} for q in p['questions']]
+    v['ivt']        = [{k: x for k, x in i.items() if k != 'notes'} for i in p['ivt']]
+    # The note of an appointment is shown back only to the patient who wrote it.
+    v['rdv']        = [{**r, 'notes': r.get('notes') if r.get('demande_par') == 'patient' else ''} for r in p['rdv']]
+    return v
+
+
 # ─── PATIENT BUILDER ───────────────────────────────────────────────────────────
 
-def _build_patient(db, pid, strip_images=True):
+def _build_patient(db, pid):
     """Assemble a full patient dict from all DB tables (PII decrypted)."""
     row = db.execute(
         "SELECT * FROM patients WHERE id=? AND (deleted IS NULL OR deleted=0)", (pid,)
@@ -67,8 +113,8 @@ def _build_patient(db, pid, strip_images=True):
     ).fetchone()[0]
     p['historique'] = [decrypt_clinical(dict(r)) for r in
         db.execute(
-            "SELECT * FROM historique WHERE patient_id=? AND (deleted IS NULL OR deleted=0) "
-            "ORDER BY date DESC LIMIT 50", (pid,)
+            f"SELECT * FROM historique WHERE patient_id=? AND (deleted IS NULL OR deleted=0) "
+            f"ORDER BY {HIST_ORDER} LIMIT 50", (pid,)
         )]
 
     rdvs = [dict(r) for r in
@@ -82,21 +128,9 @@ def _build_patient(db, pid, strip_images=True):
         r['medecin'] = '' if (med and _FERNET_RE.match(med.strip())) else med
     p['rdv'] = rdvs
 
-    imgs = [dict(r) for r in
-        db.execute(
-            "SELECT * FROM documents WHERE patient_id=? AND source='imagerie' AND deleted=0",
-            (pid,)
-        )]
-    docs = [dict(r) for r in
-        db.execute(
-            "SELECT * FROM documents WHERE patient_id=? AND source='document' AND deleted=0",
-            (pid,)
-        )]
-    for item in imgs + docs:
-        item['has_image'] = bool(item.get('image_b64'))
-    if strip_images:
-        for item in imgs + docs:
-            item.pop('image_b64', None)
+    imgs, docs = ([_doc_dict(r) for r in db.execute(
+        f"SELECT {DOC_COLS} FROM documents WHERE patient_id=? AND source=? AND deleted=0 ORDER BY date DESC, id",
+        (pid, source))] for source in ('imagerie', 'document'))
     p['imagerie']  = imgs
     p['documents'] = docs
 
@@ -107,6 +141,8 @@ def _build_patient(db, pid, strip_images=True):
         )]
     for q in questions:
         q['reponse_validee'] = bool(q['reponse_validee'])
+        q.pop('question_audio_path', None)  # server paths stay on the server
+        q.pop('reponse_audio_path', None)
     p['questions'] = questions
 
     p['ivt'] = [dict(r) for r in
@@ -243,7 +279,7 @@ def _auto_create_account(db, pid, nom, prenom, email='', app_host=''):
     db.execute(
         "INSERT INTO users (id, username, password_hash, role, nom, prenom, patient_id, status) "
         "VALUES (?,?,?,?,?,?,?,?)",
-        (uid, username, _hash(password), 'patient', nom, prenom, pid, 'active')
+        (uid, username, _hash(password), 'patient', encrypt_field(nom or ''), encrypt_field(prenom or ''), pid, 'active')
     )
 
     email_sent = False

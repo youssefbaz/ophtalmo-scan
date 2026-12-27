@@ -1,7 +1,10 @@
 from flask import Blueprint, request, jsonify
 from database import get_db, current_user, medecin_can_access_patient
-from llm import call_llm, SYSTEM_OPHTHALMO, SYSTEM_IMAGE_ANALYSIS
+import re
+import llm
+from llm import call_llm, LLMUnavailableError, SYSTEM_OPHTHALMO
 from extensions import limiter
+from security_utils import decrypt_patient
 
 bp = Blueprint('ai', __name__)
 
@@ -22,6 +25,16 @@ def _sanitize_llm(text: str, max_len: int = _LLM_MAX_INPUT) -> str:
     return cleaned[:max_len]
 
 
+def redact_patient(text: str, patient: dict) -> str:
+    """Replace the patient's names, email and phone in a text that leaves for the AI provider."""
+    names = [patient.get('email'), patient.get('telephone'), patient.get('nom'), patient.get('prenom')]
+    names += [w for n in (patient.get('nom'), patient.get('prenom')) for w in re.split(r'[\s-]+', n or '') if len(w) > 3]
+    for n in sorted({(n or '').strip() for n in names}, key=len, reverse=True):
+        if len(n) > 1:
+            text = re.sub(rf'(?<!\w){re.escape(n)}(?!\w)', '[patient]', text, flags=re.I)
+    return text
+
+
 def _has_ai_consent(db, patient_id: str) -> bool:
     row = db.execute(
         "SELECT granted FROM patient_consents "
@@ -30,6 +43,26 @@ def _has_ai_consent(db, patient_id: str) -> bool:
         (patient_id,)
     ).fetchone()
     return bool(row and row['granted'])
+
+
+def _ai_configured() -> bool:
+    return any((llm.GROQ_API_KEY, llm.GEMINI_API_KEY, llm.OPENROUTER_API_KEY))
+
+
+@bp.route('/api/ai/status', methods=['GET'])
+def ai_status():
+    """Is an AI key set on this server? With ?patient_id=, also: did that patient agree?"""
+    u = current_user()
+    if not u:
+        return jsonify({"error": "Non connecté"}), 401
+    out = {"configured": _ai_configured()}
+    pid = (request.args.get('patient_id') or '').strip()
+    if pid and u['role'] == 'medecin':
+        db = get_db()
+        if not medecin_can_access_patient(db, u['id'], pid):
+            return jsonify({"error": "Accès refusé"}), 403
+        out["consent"] = _has_ai_consent(db, pid)
+    return jsonify(out)
 
 
 @bp.route('/api/ai/question', methods=['POST'])
@@ -64,11 +97,19 @@ def ai_question():
                 "error": "Consentement IA requis pour ce patient avant d'envoyer des données cliniques à l'IA.",
                 "consent_required": True,
             }), 403
-        prompt = f"{question}\n\nContexte patient : {_sanitize_llm(context, max_len=500)}"
+        row = db.execute("SELECT nom, prenom, email, telephone FROM patients WHERE id=?", (patient_id,)).fetchone()
+        prompt = redact_patient(f"{question}\n\nContexte patient : {_sanitize_llm(context, max_len=500)}",
+                                decrypt_patient(dict(row)) if row else {})
     else:
         prompt = question
 
-    answer = call_llm(prompt, SYSTEM_OPHTHALMO, max_tokens=800)
+    try:
+        answer = call_llm(prompt, SYSTEM_OPHTHALMO, max_tokens=800)
+    except LLMUnavailableError as exc:
+        if not _ai_configured():
+            return jsonify({"error": "L'assistant n'est pas encore activé sur ce serveur.", "not_configured": True}), 503
+        return jsonify({"error": "Le service d'IA ne répond pas. Réessayez dans quelques minutes."
+                        if exc.temporary else "Le service d'IA a refusé la demande. Prévenez votre administrateur."}), 503
     return jsonify({"answer": answer})
 
 

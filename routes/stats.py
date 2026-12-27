@@ -6,8 +6,10 @@ Scoping uses SQL subqueries instead of loading patient IDs into Python first,
 so query time is O(log n) regardless of roster size.
 """
 import datetime, json as _json
+from collections import Counter
 from flask import Blueprint, jsonify
 from database import get_db, current_user, require_role
+from security_utils import decrypt_field
 
 bp = Blueprint('stats', __name__)
 
@@ -122,9 +124,11 @@ def get_stats():
     # ── RDV metrics ────────────────────────────────────────────────────────────
     today_str  = today.isoformat()
     week_start = (today - datetime.timedelta(days=today.weekday())).isoformat()
+    week_end   = (today + datetime.timedelta(days=6 - today.weekday())).isoformat()
+    month_end  = ((today.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) - datetime.timedelta(days=1)).isoformat()
 
     def _rdv_count(extra="", extra_params=None):
-        q = f"SELECT COUNT(*) FROM rdv WHERE {_scope_fk}{extra}"
+        q = f"SELECT COUNT(*) FROM rdv WHERE {_scope_fk} AND {_nd}{extra}"
         p = list(_sp) + (extra_params or [])
         return db.execute(q, p).fetchone()[0]
 
@@ -134,13 +138,13 @@ def get_stats():
     rdv_cancelled = _rdv_count(" AND statut='annulé'")
     rdv_urgent    = _rdv_count(" AND urgent=1")
     rdv_today     = _rdv_count(" AND date=?",  [today_str])
-    rdv_week      = _rdv_count(" AND date>=?", [week_start])
-    rdv_month     = _rdv_count(" AND date>=?", [month_start])
+    rdv_week      = _rdv_count(" AND date BETWEEN ? AND ?", [week_start, week_end])
+    rdv_month     = _rdv_count(" AND date BETWEEN ? AND ?", [month_start, month_end])
 
     # ── RDV per month (last 12) — one GROUP BY instead of 12 queries ─────────
     _rm_rows = db.execute(
         f"SELECT strftime('%Y-%m', date) AS ym, COUNT(*) AS n "
-        f"FROM rdv WHERE {_scope_fk} AND date >= ? GROUP BY ym",
+        f"FROM rdv WHERE {_scope_fk} AND {_nd} AND date >= ? GROUP BY ym",
         _sp + [_12m_cutoff]
     ).fetchall()
     _rm_map = {r['ym']: r['n'] for r in _rm_rows}
@@ -148,7 +152,7 @@ def get_stats():
 
     rdv_by_type = []
     for row in db.execute(
-        f"SELECT type, COUNT(*) as n FROM rdv WHERE {_scope_fk} "
+        f"SELECT type, COUNT(*) as n FROM rdv WHERE {_scope_fk} AND {_nd} "
         f"GROUP BY type ORDER BY n DESC LIMIT 8",
         _sp
     ).fetchall():
@@ -158,7 +162,7 @@ def get_stats():
     weekdays_fr = ['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim']
     _rw_rows = db.execute(
         f"SELECT strftime('%w', date) AS wd, COUNT(*) AS n "
-        f"FROM rdv WHERE {_scope_fk} GROUP BY wd",
+        f"FROM rdv WHERE {_scope_fk} AND {_nd} GROUP BY wd",
         _sp
     ).fetchall()
     _rw_map = {r['wd']: r['n'] for r in _rw_rows}
@@ -169,7 +173,7 @@ def get_stats():
 
     # ── Consultation metrics ───────────────────────────────────────────────────
     total_consults = db.execute(
-        f"SELECT COUNT(*) FROM historique WHERE {_scope_fk}", _sp
+        f"SELECT COUNT(*) FROM historique WHERE {_scope_fk} AND {_nd}", _sp
     ).fetchone()[0]
 
     avg_consults = round(total_consults / total_patients, 1) if total_patients else 0
@@ -177,29 +181,24 @@ def get_stats():
     # ── Consults per month (last 12) — one GROUP BY instead of 12 queries ─────
     _cm_rows = db.execute(
         f"SELECT strftime('%Y-%m', date) AS ym, COUNT(*) AS n "
-        f"FROM historique WHERE {_scope_fk} AND date >= ? GROUP BY ym",
+        f"FROM historique WHERE {_scope_fk} AND {_nd} AND date >= ? GROUP BY ym",
         _sp + [_12m_cutoff]
     ).fetchall()
     _cm_map = {r['ym']: r['n'] for r in _cm_rows}
     consults_per_month = [{'month': ym, 'count': _cm_map.get(ym, 0)} for ym in _12m]
 
-    top_diagnostics = []
+    # diagnostic and motif are encrypted at rest (a new token at every write), so
+    # SQL cannot group them: decrypt, then count here.
+    diagnostics, motifs = Counter(), Counter()
     for row in db.execute(
-        f"SELECT diagnostic, COUNT(*) as n FROM historique "
-        f"WHERE diagnostic != '' AND {_scope_fk} "
-        f"GROUP BY diagnostic ORDER BY n DESC LIMIT 10",
-        _sp
+        f"SELECT diagnostic, motif FROM historique WHERE {_scope_fk} AND {_nd}", _sp
     ).fetchall():
-        top_diagnostics.append({'label': row['diagnostic'], 'count': row['n']})
-
-    top_motifs = []
-    for row in db.execute(
-        f"SELECT motif, COUNT(*) as n FROM historique "
-        f"WHERE motif != '' AND {_scope_fk} "
-        f"GROUP BY motif ORDER BY n DESC LIMIT 10",
-        _sp
-    ).fetchall():
-        top_motifs.append({'label': row['motif'], 'count': row['n']})
+        for counter, value in ((diagnostics, row['diagnostic']), (motifs, row['motif'])):
+            label = (decrypt_field(value or '') or '').strip()
+            if label:
+                counter[label] += 1
+    top_diagnostics = [{'label': k, 'count': n} for k, n in diagnostics.most_common(10)]
+    top_motifs      = [{'label': k, 'count': n} for k, n in motifs.most_common(10)]
 
     # ── Antécédents distribution ──────────────────────────────────────────────
     antecedents_count = {}
@@ -232,12 +231,12 @@ def get_stats():
 
     # ── IVT metrics ───────────────────────────────────────────────────────────
     total_ivt = db.execute(
-        f"SELECT COUNT(*) FROM ivt WHERE {_scope_fk}", _sp
+        f"SELECT COUNT(*) FROM ivt WHERE {_scope_fk} AND {_nd}", _sp
     ).fetchone()[0]
 
     ivt_by_med = []
     for row in db.execute(
-        f"SELECT medicament, COUNT(*) as n FROM ivt WHERE {_scope_fk} "
+        f"SELECT medicament, COUNT(*) as n FROM ivt WHERE {_scope_fk} AND {_nd} "
         f"GROUP BY medicament ORDER BY n DESC",
         _sp
     ).fetchall():

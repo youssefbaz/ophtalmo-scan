@@ -3,7 +3,7 @@
 Supports any SMTP provider (Gmail, Outlook, Mailjet SMTP, etc.).
 Set SMTP_HOST=smtp.gmail.com, SMTP_PORT=587 for Gmail with App Password.
 """
-import os, ssl, smtplib, datetime, logging, html
+import os, re, ssl, smtplib, datetime, logging, html
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
@@ -60,114 +60,76 @@ def send_email(to_address: str, subject: str, body_html: str) -> bool:
         return False
 
 
+def email_html(title: str, body_html: str, *, rows=None, button=None, note: str = '') -> str:
+    """Shared layout for every email. `title`, `rows`, `button` label/url and `note` are
+    escaped here; `body_html` is inserted as is, so the caller escapes what it puts in it."""
+    esc = lambda v: html.escape(str(v or ''))
+    table = ''
+    if rows:
+        table = '<table style="width:100%;border-collapse:collapse;margin:18px 0;border-top:1px solid #e2e4e9">' + ''.join(
+            f'<tr><td style="padding:10px 0;width:38%;color:#59606b;border-bottom:1px solid #e2e4e9">{esc(k)}</td>'
+            f'<td style="padding:10px 0;font-weight:bold;border-bottom:1px solid #e2e4e9">{esc(v)}</td></tr>'
+            for k, v in rows) + '</table>'
+    btn = ''
+    if button and str(button[1]).startswith(('http://', 'https://')):
+        btn = (f'<p style="margin:24px 0"><a href="{esc(button[1])}" style="display:inline-block;padding:12px 22px;'
+               f'background:#2350c9;color:#ffffff;border-radius:7px;text-decoration:none;font-weight:bold">{esc(button[0])}</a></p>')
+    small = f'<p style="color:#59606b;font-size:14px">{esc(note)}</p>' if note else ''
+    return f"""<html lang="fr"><body style="margin:0;padding:24px;background:#f7f8f9;color:#17191d;font-family:Arial,sans-serif;font-size:16px;line-height:1.5">
+<div style="max-width:540px;margin:0 auto;padding:28px;background:#ffffff;border:1px solid #e2e4e9;border-radius:10px">
+  <div style="font-size:16px;font-weight:bold">OphtalmoScan</div>
+  <h1 style="margin:22px 0 12px;font-size:22px;line-height:1.25">{esc(title)}</h1>
+  {body_html}{table}{btn}{small}
+  <p style="margin:28px 0 0;padding-top:14px;border-top:1px solid #e2e4e9;color:#59606b;font-size:13px">Ce message est envoyé automatiquement. Merci de ne pas y répondre.</p>
+</div></body></html>"""
+
+
+def _dr(name: str) -> str:
+    """'Dr. Jean Dr. Martin' or 'Martin' -> 'Dr Jean Martin', 'Dr Martin'."""
+    clean = ' '.join(re.sub(r'\bdr\b\.?', '', str(name or ''), flags=re.I).split())
+    return f"Dr {clean}" if clean else 'Votre médecin'
+
+
+def _date_fr(iso: str) -> str:
+    try:
+        return datetime.date.fromisoformat(str(iso)[:10]).strftime('%d/%m/%Y')
+    except ValueError:
+        return str(iso or '')
+
+
+def _hello(prenom: str, nom: str) -> str:
+    return f"<p>Bonjour {html.escape(f'{prenom} {nom}'.strip())},</p>"
+
+
 def send_credentials_email(to_address: str, prenom: str, nom: str,
                            username: str, password: str, app_host: str = '') -> bool:
     """Send login credentials to a newly created patient account."""
-    login_url  = f"{app_host}/" if app_host else "l'application"
-    h_prenom   = html.escape(prenom)
-    h_nom      = html.escape(nom)
-    h_username = html.escape(username)
-    h_password = html.escape(password)
-    body = f"""
-<html><body style="font-family:Arial,sans-serif;color:#222;background:#f5f5f5;padding:24px">
-<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08)">
-  <div style="background:#0e7a76;padding:22px 28px">
-    <div style="font-size:22px;font-weight:bold;color:#fff">👁 OphtalmoScan</div>
-    <div style="font-size:13px;color:rgba(255,255,255,.8);margin-top:4px">Votre espace patient</div>
-  </div>
-  <div style="padding:28px">
-    <h2 style="color:#0e7a76;margin-top:0">Bienvenue, {h_prenom} {h_nom} !</h2>
-    <p>Votre dossier patient a été créé. Voici vos identifiants de connexion :</p>
-    <table style="width:100%;background:#f0faf9;border-radius:8px;border:1px solid #b2dfdb;border-collapse:collapse;margin:18px 0">
-      <tr>
-        <td style="padding:12px 16px;color:#555;border-bottom:1px solid #b2dfdb;width:40%">🔑 Identifiant</td>
-        <td style="padding:12px 16px;font-weight:700;font-family:monospace;font-size:15px;border-bottom:1px solid #b2dfdb">{h_username}</td>
-      </tr>
-      <tr>
-        <td style="padding:12px 16px;color:#555">🔒 Mot de passe</td>
-        <td style="padding:12px 16px;font-weight:700;font-family:monospace;font-size:15px">{h_password}</td>
-      </tr>
-    </table>
-    <p style="font-size:13px;color:#374151">Connectez-vous sur <a href="{login_url}" style="color:#0e7a76">{html.escape(login_url) or "l'application"}</a> pour consulter vos rendez-vous, documents et poser des questions à votre médecin.</p>
-    <div style="background:#fff8e1;border:1px solid #f59e0b;border-radius:8px;padding:12px 16px;margin-top:18px;font-size:12px;color:#92400e">
-      ⚠️ Conservez ces identifiants en lieu sûr. Nous ne vous demanderons jamais votre mot de passe par téléphone.
-    </div>
-    <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0">
-    <p style="color:#9ca3af;font-size:11px;margin:0">— OphtalmoScan · Ce message est généré automatiquement</p>
-  </div>
-</div>
-</body></html>"""
+    body = email_html(
+        "Votre espace patient est ouvert",
+        _hello(prenom, nom) + "<p>Vous pouvez voir vos rendez-vous, envoyer vos examens et écrire à votre médecin. "
+        "Voici vos identifiants :</p>",
+        rows=[("Identifiant", username), ("Mot de passe", password)],
+        button=("Me connecter", f"{app_host}/patient"),
+        note="Gardez ces identifiants pour vous. Nous ne vous demanderons jamais votre mot de passe par téléphone.")
     return send_email(to_address, "Vos identifiants OphtalmoScan", body)
 
 
 def send_account_validated_email(to_address: str, prenom: str, nom: str,
                                   username: str, app_host: str = '') -> bool:
-    """Notify a médecin that their account has been validated by the admin."""
-    login_url  = f"{app_host}/" if app_host else "l'application"
-    h_prenom   = html.escape(prenom)
-    h_nom      = html.escape(nom)
-    h_username = html.escape(username)
-    body = f"""
-<html><body style="font-family:Arial,sans-serif;color:#222;background:#f5f5f5;padding:24px">
-<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08)">
-  <div style="background:#0e7a76;padding:22px 28px">
-    <div style="font-size:22px;font-weight:bold;color:#fff">👁 OphtalmoScan</div>
-    <div style="font-size:13px;color:rgba(255,255,255,.8);margin-top:4px">Système de gestion ophtalmologique</div>
-  </div>
-  <div style="padding:28px">
-    <h2 style="color:#0e7a76;margin-top:0">Votre compte a été activé</h2>
-    <p>Bonjour Dr. <strong>{h_prenom} {h_nom}</strong>,</p>
-    <p>Nous avons le plaisir de vous informer que votre compte OphtalmoScan a été <strong style="color:#0e7a76">validé par l'administrateur</strong>.</p>
-    <p>Vous pouvez dès maintenant vous connecter avec votre identifiant :</p>
-    <table style="width:100%;background:#f0faf9;border-radius:8px;border:1px solid #b2dfdb;border-collapse:collapse;margin:18px 0">
-      <tr>
-        <td style="padding:12px 16px;color:#555;width:40%">🔑 Identifiant</td>
-        <td style="padding:12px 16px;font-weight:700;font-family:monospace;font-size:15px">{h_username}</td>
-      </tr>
-    </table>
-    <div style="text-align:center;margin:24px 0">
-      <a href="{login_url}" style="background:#0e7a76;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">
-        Se connecter
-      </a>
-    </div>
-    <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0">
-    <p style="color:#9ca3af;font-size:11px;margin:0">— OphtalmoScan · Ce message est généré automatiquement</p>
-  </div>
-</div>
-</body></html>"""
-    return send_email(to_address, "Votre compte OphtalmoScan a été activé", body)
+    """Notify a user that an administrator has opened their account."""
+    body = email_html(
+        "Votre compte est ouvert",
+        _hello(prenom, nom) + "<p>Un administrateur a validé votre compte. Vous pouvez vous connecter.</p>",
+        rows=[("Identifiant", username)], button=("Me connecter", f"{app_host}/"))
+    return send_email(to_address, "Votre compte OphtalmoScan est ouvert", body)
 
 
 def _rdv_html(prenom, nom, date_str, heure, type_rdv, medecin):
-    h_prenom   = html.escape(prenom)
-    h_nom      = html.escape(nom)
-    h_date     = html.escape(str(date_str))
-    h_heure    = html.escape(str(heure))
-    h_type_rdv = html.escape(str(type_rdv))
-    h_medecin  = html.escape(str(medecin))
-    return f"""
-<html><body style="font-family:Arial,sans-serif;color:#222;background:#f5f5f5;padding:24px">
-<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08)">
-  <div style="background:#0e7a76;padding:22px 28px">
-    <div style="font-size:22px;font-weight:bold;color:#fff;letter-spacing:1px">👁 OphtalmoScan</div>
-    <div style="font-size:13px;color:rgba(255,255,255,.8);margin-top:4px">Cabinet d'Ophtalmologie</div>
-  </div>
-  <div style="padding:28px">
-    <h2 style="color:#0e7a76;margin-top:0">Rappel de rendez-vous</h2>
-    <p>Bonjour <strong>{h_prenom} {h_nom}</strong>,</p>
-    <p>Nous vous rappelons votre rendez-vous de demain :</p>
-    <table style="width:100%;background:#f9f9f9;border-radius:8px;border:1px solid #e5e7eb;border-collapse:collapse;margin:16px 0">
-      <tr><td style="padding:10px 14px;color:#666;border-bottom:1px solid #e5e7eb">📅 Date</td><td style="padding:10px 14px;font-weight:700;border-bottom:1px solid #e5e7eb">{h_date}</td></tr>
-      <tr><td style="padding:10px 14px;color:#666;border-bottom:1px solid #e5e7eb">⏰ Heure</td><td style="padding:10px 14px;font-weight:700;border-bottom:1px solid #e5e7eb">{h_heure}</td></tr>
-      <tr><td style="padding:10px 14px;color:#666;border-bottom:1px solid #e5e7eb">🔬 Type</td><td style="padding:10px 14px;border-bottom:1px solid #e5e7eb">{h_type_rdv}</td></tr>
-      <tr><td style="padding:10px 14px;color:#666">👨‍⚕️ Médecin</td><td style="padding:10px 14px">{h_medecin}</td></tr>
-    </table>
-    <p style="color:#6b7280;font-size:13px">En cas d'empêchement, merci de nous contacter dès que possible.</p>
-    <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0">
-    <p style="color:#9ca3af;font-size:11px;margin:0">— OphtalmoScan · Ce message est généré automatiquement</p>
-  </div>
-</div>
-</body></html>"""
+    return email_html(
+        "Votre rendez-vous de demain",
+        _hello(prenom, nom) + "<p>Nous vous attendons demain.</p>",
+        rows=[("Date", _date_fr(date_str)), ("Heure", heure), ("Motif", type_rdv), ("Médecin", _dr(medecin))],
+        note="Vous ne pouvez pas venir ? Prévenez le cabinet dès que possible.")
 
 
 def send_message_email(to_address: str, prenom: str, nom: str,
@@ -175,51 +137,17 @@ def send_message_email(to_address: str, prenom: str, nom: str,
                        rdv_info: dict | None = None,
                        app_host: str = '') -> bool:
     """Notify a patient that their doctor sent them a message."""
-    login_url = f"{app_host}/" if app_host else "l'application"
-    h_prenom  = html.escape(prenom)
-    h_nom     = html.escape(nom)
-    h_doctor  = html.escape(doctor_name)
-    h_msg     = html.escape(message_text).replace('\n', '<br>')
-    rdv_block = ''
-    if rdv_info:
-        h_date  = html.escape(str(rdv_info.get('date', '')))
-        h_heure = html.escape(str(rdv_info.get('heure', '')))
-        h_type  = html.escape(str(rdv_info.get('type', '')))
-        rdv_block = f"""
-    <div style="background:#f0faf9;border:1px solid #b2dfdb;border-radius:8px;padding:12px 16px;margin:16px 0;font-size:13px">
-      <div style="font-weight:700;color:#0e7a76;margin-bottom:6px">📅 Concernant votre rendez-vous</div>
-      <div style="color:#374151">{h_date} à {h_heure} — {h_type}</div>
-    </div>"""
-    body = f"""
-<html><body style="font-family:Arial,sans-serif;color:#222;background:#f5f5f5;padding:24px">
-<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08)">
-  <div style="background:#0e7a76;padding:22px 28px">
-    <div style="font-size:22px;font-weight:bold;color:#fff">👁 OphtalmoScan</div>
-    <div style="font-size:13px;color:rgba(255,255,255,.8);margin-top:4px">Votre espace patient</div>
-  </div>
-  <div style="padding:28px">
-    <h2 style="color:#0e7a76;margin-top:0">Nouveau message de votre médecin</h2>
-    <p>Bonjour <strong>{h_prenom} {h_nom}</strong>,</p>
-    <p>Le <strong>Dr. {h_doctor}</strong> vous a envoyé un message :</p>
-    {rdv_block}
-    <div style="background:#f9fafb;border-left:4px solid #0e7a76;border-radius:0 8px 8px 0;padding:14px 16px;margin:16px 0;font-size:14px;line-height:1.6;color:#111827">
-      {h_msg}
-    </div>
-    <div style="text-align:center;margin:24px 0">
-      <a href="{html.escape(login_url)}" style="background:#0e7a76;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">
-        Voir le message →
-      </a>
-    </div>
-    <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0">
-    <p style="color:#9ca3af;font-size:11px;margin:0">— OphtalmoScan · Ce message est généré automatiquement</p>
-  </div>
-</div>
-</body></html>"""
-    subject = f"Message de Dr. {doctor_name} — OphtalmoScan"
-    return send_email(to_address, subject, body)
+    doctor = _dr(doctor_name)
+    rows = [("Rendez-vous concerné", f"{_date_fr(rdv_info.get('date'))} à {rdv_info.get('heure') or ''}, {rdv_info.get('type') or ''}")] if rdv_info else None
+    text = html.escape(message_text).replace('\n', '<br>')
+    body = email_html(
+        f"Message du {doctor}" if doctor.startswith('Dr') else "Message de votre médecin",
+        _hello(prenom, nom) + f'<p style="padding:14px 16px;background:#f7f8f9;border-radius:7px">{text}</p>',
+        rows=rows, button=("Lire et répondre", f"{app_host}/patient"))
+    return send_email(to_address, f"Message du {doctor}, OphtalmoScan" if doctor.startswith('Dr') else "Message de votre médecin, OphtalmoScan", body)
 
 
-def send_rdv_email_reminders(app):
+def send_rdv_email_reminders(app, counts: dict | None = None):
     """Send email reminders for tomorrow's RDVs (called by scheduler)."""
     with app.app_context():
         from database import get_db
@@ -237,19 +165,22 @@ def send_rdv_email_reminders(app):
             (tomorrow,)
         ).fetchall()
 
-        sent = 0
+        sent = tried = 0
         for row in rows:
             email  = decrypt_field(row['email']  or '')
             prenom = decrypt_field(row['prenom'] or '')
             nom    = decrypt_field(row['nom']    or '')
             if not email or '@' not in email:
                 continue
-            subject = f"Rappel RDV Ophtalmologie — {tomorrow} à {row['heure']}"
+            tried += 1
+            subject = f"Rappel : rendez-vous le {_date_fr(tomorrow)} à {row['heure']}"
             body    = _rdv_html(prenom, nom, tomorrow, row['heure'], row['type'], row['medecin'])
             if send_email(email, subject, body):
                 db.execute("UPDATE rdv SET email_envoye=1 WHERE id=?", (row['id'],))
                 sent += 1
 
+        if counts is not None:
+            counts['failed'] = tried - sent
         if sent:
             db.commit()
         logger.info(f"Email reminders: {sent}/{len(rows)} sent for {tomorrow}.")

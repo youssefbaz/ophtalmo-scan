@@ -16,7 +16,7 @@ import qrcode
 from flask import Blueprint, request, jsonify
 from werkzeug.security import check_password_hash
 from database import get_db, current_user, log_audit
-from security_utils import get_client_ip, get_user_agent
+from security_utils import get_client_ip, get_user_agent, decrypt_field
 
 bp = Blueprint('totp', __name__)
 
@@ -58,7 +58,7 @@ def totp_setup():
     secret = pyotp.random_base32()
 
     # Build the OTP auth URL for QR code
-    label    = f"{u['nom']} {u.get('prenom', '')}".strip()
+    label    = f"{decrypt_field(u['nom'] or '')} {decrypt_field(u.get('prenom') or '')}".strip()
     totp_uri = pyotp.totp.TOTP(secret).provisioning_uri(
         name=label, issuer_name=_ISSUER
     )

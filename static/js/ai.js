@@ -1,163 +1,129 @@
-// ─── AI ASSISTANT ─────────────────────────────────────────────────────────────
-function renderAiAssistant(c) {
+// ─── ASSISTANT ────────────────────────────────────────────────────────────────
+// La conversation reste le temps de la session, pour un seul compte. Le dossier d'un
+// patient n'est joint que s'il est affiché en haut, et sans son nom.
+const _ai = { user: null, msgs: [], status: null, busy: false };
+const AI_EXEMPLES = {
+  general: ['Quels sont les critères de retraitement anti-VEGF dans la DMLA exsudative ?', 'Comment interpréter un rapport C/D à 0,7 ?', 'Kératocône de stade II : quand proposer un cross-linking ?', 'Quels sont les stades de la rétinopathie diabétique et leur traitement ?', 'Explique la cataracte avec des mots simples, pour un patient.'],
+  patient: ['Résume ce dossier en quelques lignes.', 'Quels points vérifier au prochain contrôle ?', 'Quelles interactions surveiller avec le traitement en cours ?', 'Explique ce diagnostic avec des mots simples, pour le patient.'],
+};
+
+/** Rien ne peut partir : pas de clé sur le serveur, ou patient joint sans accord. */
+const _aiOff = () => _ai.status?.configured === false || (!!aiContextPid && _ai.status?.consent === false);
+
+async function renderAiAssistant(c) {
+  if (_ai.user !== USER.id) Object.assign(_ai, { user: USER.id, msgs: [], status: null, busy: false });
+  _ai.status = await api(`/api/ai/status${aiContextPid ? `?patient_id=${encodeURIComponent(aiContextPid)}` : ''}`);
+  const off = _aiOff(), draft = document.getElementById('aiInput')?.value || '';
   c.innerHTML = `
-    <div class="ai-panel card" style="padding:0">
-      <div class="ai-header">
-        <div class="ai-dot"></div>
-        <div>
-          <div style="font-family:'Playfair Display',serif;font-size:16px">Assistant IA Ophtalmologie</div>
-          <div style="font-size:12px;color:var(--text2)">Spécialisé en pathologies et imagerie oculaires</div>
-        </div>
-        ${currentPatientId?`<span class="badge badge-teal" style="margin-left:auto">Contexte: Patient chargé</span>`:''}
-      </div>
-      <div class="ai-messages" id="aiMessages">
-        <div class="msg msg-ai">
-          <div class="msg-sender">🤖 IA OPHTHALMO</div>
-          <div class="msg-bubble">Bonjour Docteur. Je suis votre assistant spécialisé ophtalmologie.\n\nJe peux vous aider à:\n• Répondre aux questions cliniques ophtalmologiques\n• Proposer des diagnostics différentiels\n• Donner des recommandations thérapeutiques\n\nPosez votre question ou chargez le contexte d'un patient.</div>
-        </div>
-      </div>
-      <div class="quick-qs">
-        <button class="quick-q" onclick="sendQuickQ('Critères retraitement anti-VEGF DMLA exsudative ?')">DMLA anti-VEGF</button>
-        <button class="quick-q" onclick="sendQuickQ('Interpréter rapport C/D 0.7 glaucome ?')">Rapport C/D</button>
-        <button class="quick-q" onclick="sendQuickQ('Kératocône grade II : cross-linking indiqué ?')">Kératocône</button>
-        <button class="quick-q" onclick="sendQuickQ('Rétinopathie diabétique stades et traitement ?')">Rétinopathie DT</button>
-        <button class="quick-q" onclick="sendQuickQ('Expliquer cataracte au patient simplement')">Expliquer cataracte</button>
-      </div>
-      <div class="ai-input-area">
-        <textarea id="aiInput" placeholder="Question ophtalmologique..." rows="1"
-          onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendAiMsg()}"
-          oninput="this.style.height='auto';this.style.height=this.scrollHeight+'px'"></textarea>
-        <button class="send-btn" id="sendAiBtn" onclick="sendAiMsg()">
-          <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8"/></svg>
-        </button>
-      </div>
+    <header class="page-head"><div class="page-head-row"><div class="page-head-text"><h1 class="page-title">Assistant</h1><p class="page-meta">Répond à vos questions d'ophtalmologie. Ses réponses peuvent être fausses : vérifiez-les avant de décider.</p></div>
+      <div class="page-actions"><button type="button" class="btn" id="aiClear" onclick="clearAi()">Nouvelle conversation</button></div></div></header>
+    <div class="ai-page">
+      ${_ai.status?.configured === false ? `<div class="notice notice-warn">${icon('alert')}<div><strong>L'assistant n'est pas encore activé.</strong> Demandez à la personne qui gère l'application.</div></div>` : `
+      <section class="ai-ctx" id="aiCtx" aria-label="Dossier joint"></section>
+      <div class="ai-thread" id="aiMessages" role="log" aria-label="Conversation"></div>
+      <form class="ai-form" onsubmit="event.preventDefault();sendAiMsg()">
+        <label class="field-label" for="aiInput">Votre question</label>
+        <textarea class="input" id="aiInput" rows="2" maxlength="2000" aria-describedby="aiHint"${off ? ' disabled' : ''}>${escA(draft)}</textarea>
+        <div class="ai-send"><p class="muted" id="aiHint">N'écrivez pas le nom du patient. Entrée pour envoyer, Maj + Entrée pour aller à la ligne.</p><button type="submit" class="btn btn-primary" id="sendAiBtn"${off ? ' disabled' : ''}>${icon('send', 15)}Envoyer</button></div>
+      </form>`}
     </div>`;
+  document.getElementById('aiClear').hidden = !_ai.msgs.length;
+  const input = document.getElementById('aiInput');
+  if (!input) return;
+  input.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendAiMsg(); } };
+  document.getElementById('aiMessages').onclick = e => {
+    const b = e.target.closest('button');
+    if (b?.dataset.ask) sendQuickQ(b.dataset.ask);
+    if (b?.dataset.msg) navigator.clipboard.writeText(_ai.msgs[+b.dataset.msg].text).then(() => toast('Réponse copiée'), () => toast("La réponse n'a pas pu être copiée", 'error'));
+    if (b?.dataset.retry) _aiRetry();
+  };
+  _drawAiCtx();
+  _drawAi();
 }
 
-// ─── AI FUNCTIONS ─────────────────────────────────────────────────────────────
-function sendQuickQ(q) { document.getElementById('aiInput').value=q; sendAiMsg(); }
-
-async function sendAiMsg() {
-  const inp = document.getElementById('aiInput');
-  const q = inp.value.trim(); if(!q) return;
-  inp.value=''; inp.style.height='auto';
-  addMsg('user',q);
-  const btn = document.getElementById('sendAiBtn'); btn.disabled=true;
-  const lid='l'+Date.now();
-  document.getElementById('aiMessages').innerHTML+=`<div class="msg msg-ai" id="${lid}"><div class="msg-sender">🤖</div><div class="msg-bubble"><span class="loading-dots"><span></span><span></span><span></span></span></div></div>`;
-  scrollAi();
-  const res = await api('/api/ai/question','POST',{question:q,context:aiContext,patient_id:aiContextPid});
-  document.getElementById(lid)?.remove();
-  addMsg('ai', res.answer||res.error||'Erreur');
-  btn.disabled=false;
-}
-
-function addMsg(role,text) {
-  const d=document.getElementById('aiMessages');
-  d.innerHTML+=`<div class="msg msg-${role==='user'?'user':'ai'}"><div class="msg-sender">${role==='user'?'👨‍⚕️ MÉDECIN':'🤖 IA OPHTHALMO'}</div><div class="msg-bubble">${escH(text)}</div></div>`;
-  scrollAi();
-}
-function scrollAi(){const d=document.getElementById('aiMessages');if(d)d.scrollTop=d.scrollHeight;}
-
-async function startAiContext(pid) {
-  const p = await api(`/api/patients/${pid}`);
-  aiContext = `Patient: ${p.prenom} ${p.nom}, ${new Date().getFullYear()-new Date(p.ddn).getFullYear()} ans. Antécédents: ${p.antecedents.join(', ')}. Dernier traitement: ${p.historique[0]?.traitement||'NC'}`;
-  aiContextPid = pid;
-  showView('ai-assistant');
-  setTimeout(()=>addMsg('ai',`Contexte chargé pour ${p.prenom} ${p.nom}.\nAntécédents: ${p.antecedents.join(', ')}\nDernier traitement: ${p.historique[0]?.traitement||'NC'}\n\nQuelle est votre question ?`),100);
-}
-
-async function softDeleteDoc(pid, docId, type) {
-  if (!confirm(`Supprimer "${type}" de la vue active ?\nL'image reste conservée dans l'historique.`)) return;
-  const res = await api(`/api/patients/${pid}/documents/${docId}`, 'DELETE');
-  if (res.ok) loadPatient(pid);
-  else alert(res.error || 'Erreur');
-}
-
-async function restoreDoc(pid, docId, btn) {
-  btn.disabled = true;
-  const res = await api(`/api/patients/${pid}/documents/${docId}/restore`, 'POST');
-  if (res.ok) loadPatient(pid);
-  else { alert(res.error || 'Erreur'); btn.disabled = false; }
-}
-
-async function toggleDeletedDocs(pid, btn) {
-  const panel = document.getElementById(`deleted-docs-${pid}`);
-  if (panel.style.display !== 'none') {
-    panel.style.display = 'none';
-    btn.textContent = '🗂 Voir l\'historique des documents supprimés';
+function _drawAiCtx() {
+  const box = document.getElementById('aiCtx');
+  if (!box) return;
+  const p = aiContextPid && ((window._sidebarPatients || []).find(x => x.id === aiContextPid) || (window._currentPatient?.id === aiContextPid ? window._currentPatient : null));
+  if (!aiContextPid) {
+    box.innerHTML = `<div class="ai-ctx-row"><span class="muted">Aucun dossier joint, la question reste générale.</span><button type="button" class="btn btn-sm" onclick="pickAiPatient()">${icon('user', 14)}Joindre un dossier</button></div>`;
     return;
   }
-  btn.textContent = '⏳ Chargement…';
-  const deleted = await api(`/api/patients/${pid}/documents/deleted`);
-  if (!deleted.length) {
-    panel.innerHTML = '<div style="color:var(--text3);font-size:13px;padding:10px 0">Aucun document supprimé.</div>';
-  } else {
-    panel.innerHTML = `
-      <div style="font-size:11px;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:1px;margin-bottom:10px">
-        Historique — ${deleted.length} document(s) supprimé(s)
-      </div>
-      <div style="display:flex;flex-direction:column;gap:8px">
-        ${deleted.map(d => `
-          <div style="display:flex;align-items:center;gap:12px;padding:10px 14px;background:var(--card);border:1px solid var(--border);border-radius:10px;opacity:.75">
-            <span style="font-size:22px">${d.has_image ? '🖼️' : '📎'}</span>
-            <div style="flex:1;min-width:0">
-              <div style="font-size:13px;font-weight:600;color:var(--text)">${d.type}</div>
-              <div style="font-size:11px;color:var(--text3)">Uploadé le ${fmtDate(d.date)} · Supprimé le ${fmtDate(d.deleted_at)}</div>
-              ${d.analyse_ia ? `<div style="font-size:11px;color:var(--teal2);margin-top:2px">✓ Analyse IA disponible</div>` : ''}
-            </div>
-            <div style="display:flex;gap:6px;flex-shrink:0">
-              ${d.has_image ? `<button class="btn btn-ghost btn-sm" style="font-size:11px" onclick="openImageViewer('${d.id}','${pid}','${escJ(d.type)}','','','')">👁</button>` : ''}
-              <button class="btn btn-ghost btn-sm" style="font-size:11px;color:var(--teal2)" onclick="restoreDoc('${pid}','${d.id}',this)">↩ Restaurer</button>
-            </div>
-          </div>`).join('')}
-      </div>`;
-  }
-  panel.style.display = 'block';
-  btn.textContent = '🗂 Masquer l\'historique';
+  const denied = _ai.status?.consent === false;
+  box.innerHTML = `<div class="ai-ctx-row"><span>Dossier joint : <strong>${escH(p ? _ptName(p) : aiContextPid)}</strong></span>
+      <span class="btn-group"><button type="button" class="btn btn-sm" onclick="pickAiPatient()">Changer</button><button type="button" class="btn btn-sm" onclick="clearAiContext()">${icon('x', 14)}Retirer</button></span></div>
+    <details class="ai-sent"><summary>Ce qui est envoyé avec la question</summary><p>${escH(aiContext)}</p></details>
+    ${denied ? `<div class="notice notice-warn">${icon('alert')}<div><strong>Ce patient n'a pas donné son accord pour l'IA.</strong> Son dossier ne peut pas être envoyé. Il peut donner son accord depuis son espace patient. Retirez le dossier pour poser une question générale.</div></div>` : ''}`;
 }
 
-async function analyzeDocAI(pid, docId, type) {
-  const el = event.target;
-  const origText = el.textContent;
-  el.textContent = '⏳…'; el.disabled = true;
-  const res = await api(`/api/patients/${pid}/documents/${docId}/analyze`, 'POST', {});
-  el.textContent = origText; el.disabled = false;
-  if (res.ok) {
-    // Show result in the image viewer
-    window._pendingTab = 'media';
-    await loadPatient(pid);
-    openImageViewer(docId, pid, type, '', '', '');
-  } else {
-    alert('Erreur analyse IA : ' + (res.error || 'inconnue'));
-  }
+/** Résumé clinique joint à la question. Ni nom, ni date de naissance. 500 caractères au plus côté serveur. */
+function _aiContextText(p) {
+  const h = [...(p.historique || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''))[0], age = _ptAge(p.ddn);
+  const pair = (od, og, unit = '') => od || og ? `OD ${od || '?'}${unit}, OG ${og || '?'}${unit}` : '';
+  return [`${p.sexe === 'F' ? 'Patiente' : 'Patient'}${age !== null ? ` de ${age} ans` : ''}.`,
+    `Antécédents : ${(p.antecedents || []).join(', ') || 'aucun renseigné'}.`, `Allergies : ${(p.allergies || []).join(', ') || 'aucune renseignée'}.`,
+    h ? `Dernière consultation le ${fmtDate(h.date)} : ${h.diagnostic || h.motif || 'sans diagnostic noté'}. Traitement : ${h.traitement || 'non renseigné'}.` : 'Aucune consultation enregistrée.',
+    h && pair(h.acuite_od, h.acuite_og) ? `Acuité ${pair(h.acuite_od, h.acuite_og)}.` : '', h && pair(h.tension_od, h.tension_og) ? `Tonus ${pair(h.tension_od, h.tension_og, ' mmHg')}.` : ''].filter(Boolean).join(' ').slice(0, 500);
+}
+/** Ouvre l'assistant avec le dossier d'un patient joint. */
+async function startAiContext(pid) {
+  const live = navToken('assistant'), p = await api(`/api/patients/${encodeURIComponent(pid)}`);
+  if (!live()) return;
+  if (!p || p.error) { toast(p?.error || "Le dossier n'a pas pu être joint", 'error'); return; }
+  if (aiContextPid !== pid) _ai.msgs = [];   // une conversation ne mélange pas deux patients
+  aiContext = _aiContextText(p);
+  aiContextPid = pid;
+  showView('ai-assistant');
+}
+function clearAiContext() { aiContext = ''; aiContextPid = ''; _ai.msgs = []; showView('ai-assistant'); }
+function clearAi() { _ai.msgs = []; _drawAi(); document.getElementById('aiInput').focus(); }
+function pickAiPatient() {
+  showModal('Joindre un dossier', `<div class="field" id="aiPatField"><label class="field-label" for="aiPat">Patient</label><div class="combo"><input class="input" id="aiPat" role="combobox" aria-expanded="false" aria-controls="aiPatList" aria-autocomplete="list" autocomplete="off" placeholder="Nom ou numéro de dossier"><div class="combo-list" id="aiPatList" role="listbox" aria-label="Patients" hidden></div></div><p class="field-error">${icon('alert', 14)}Choisissez un patient dans la liste.</p><p class="field-hint">L'âge, les antécédents et la dernière consultation sont envoyés avec vos questions. Jamais le nom.</p></div>`,
+    async () => { if (!pid) { document.getElementById('aiPatField').classList.add('has-error'); return; } closeModal(); await startAiContext(pid); }, { confirmLabel: 'Joindre' });
+  let pid = '';
+  _combo('aiPat', 'aiPatList', q => matchPatients(window._sidebarPatients || [], q).slice(0, 8).map(x => ({ id: x.id, label: _ptName(x), sub: x.ddn ? fmtDate(x.ddn) : x.id })), it => { pid = it ? it.id : ''; });
 }
 
-async function openImageViewer(imgId, pid, type, notes, patientName, antecedents) {
-  document.getElementById('modalImageTitle').textContent = type;
-  document.getElementById('modalImageContent').innerHTML = `
-    <div style="text-align:center;padding:30px;color:var(--text3)">⏳ Chargement…</div>`;
-  openModal('modalImage');
+function sendQuickQ(q) { document.getElementById('aiInput').value = q; sendAiMsg(); }
 
-  const doc = await api(`/api/patients/${pid}/documents/${imgId}`);
-  const imgHtml = doc.image_b64
-    ? `<img src="data:image/jpeg;base64,${doc.image_b64}" style="max-width:100%;max-height:62vh;border-radius:10px;object-fit:contain;display:block;margin:0 auto">`
-    : `<div style="background:var(--bg2);border-radius:12px;min-height:160px;display:flex;align-items:center;justify-content:center;font-size:48px">🔬</div>`;
-
-  const existingAnalysis = doc.analyse_ia
-    ? `<div style="margin-top:12px;background:var(--teal-dim);border:1px solid rgba(14,165,160,0.2);border-radius:10px;padding:14px;font-size:13px;color:var(--text2);white-space:pre-wrap;line-height:1.6"><div style="font-size:11px;color:var(--teal2);margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px">🤖 Analyse IA</div>${doc.analyse_ia}</div>`
-    : '';
-
-  document.getElementById('modalImageContent').innerHTML = `
-    ${imgHtml}
-    ${notes ? `<div style="margin-top:10px;font-size:12px;color:var(--text3)">${notes}</div>` : ''}
-    <div id="aiAnalysisBox" style="margin-top:12px;background:var(--teal-dim);border:1px solid rgba(14,165,160,0.2);border-radius:10px;padding:14px;display:none">
-      <div style="font-size:11px;color:var(--teal2);margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px">🤖 Analyse IA</div>
-      <div id="aiAnalysisText" style="font-size:13px;color:var(--text2);white-space:pre-wrap;line-height:1.6"></div>
-    </div>
-    ${existingAnalysis}
-    <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">
-      <button class="btn btn-ghost" onclick="closeModal('modalImage')">Fermer</button>
-    </div>`;
+async function sendAiMsg() {
+  const inp = document.getElementById('aiInput'), q = inp.value.trim();
+  if (!q || _ai.busy || _aiOff()) return;
+  inp.value = '';
+  addMsg('user', q);
+  await _aiAsk(q);
+  if (currentView === 'ai-assistant') document.getElementById('aiInput')?.focus();
 }
+async function _aiAsk(q) {
+  const msgs = _ai.msgs;
+  _ai.busy = true;
+  _drawAi();
+  const res = await api('/api/ai/question', 'POST', { question: q, context: aiContext, patient_id: aiContextPid });
+  _ai.busy = false;
+  if (msgs !== _ai.msgs) { _drawAi(); return; }   // conversation effacée ou patient changé entre-temps
+  if (res.answer) addMsg('ai', res.answer); else addMsg('error', res.error || "L'assistant n'a pas répondu.");
+}
+function _aiRetry() {
+  if (_ai.busy) return;
+  _ai.msgs.pop();
+  const last = _ai.msgs[_ai.msgs.length - 1];
+  if (last?.role === 'user') _aiAsk(last.text); else _drawAi();
+}
+
+/** Ajoute un message : 'user', 'ai' ou 'error'. */
+function addMsg(role, text) { _ai.msgs.push({ role, text }); _drawAi(); }
+function _drawAi() {
+  const box = document.getElementById('aiMessages');
+  if (!box) return;
+  const off = _aiOff(), send = document.getElementById('sendAiBtn');
+  document.getElementById('aiClear').hidden = !_ai.msgs.length;
+  if (_ai.busy) send.setAttribute('aria-busy', 'true'); else send.removeAttribute('aria-busy');
+  box.innerHTML = !_ai.msgs.length ? `<h2 class="section-title">Exemples de questions</h2><ul class="list ai-ex">${AI_EXEMPLES[aiContextPid ? 'patient' : 'general'].map(x => `<li><button type="button" data-ask="${escA(x)}"${off ? ' disabled' : ''}>${escH(_nb(x))}</button></li>`).join('')}</ul>`
+    : _ai.msgs.map((m, i) => m.role === 'user' ? `<div class="ai-me"><span class="sr-only">Vous : </span>${escH(m.text)}</div>`
+      : m.role === 'error' ? `<div class="notice notice-alert">${icon('alert')}<div>${escH(m.text)}</div>${i === _ai.msgs.length - 1 ? '<button type="button" class="btn btn-sm" data-retry="1">Réessayer</button>' : ''}</div>`
+      : `<div class="ai-note"><div class="ai-note-label">${icon('sparkle', 15)}Brouillon à vérifier par le médecin</div><div class="ai-txt">${escH(m.text)}</div><button type="button" class="btn btn-sm" data-msg="${i}">${icon('copy', 14)}Copier</button></div>`).join('')
+      + (_ai.busy ? '<p class="muted" role="status">L\'assistant prépare une réponse…</p>' : '');
+  if (_ai.msgs.length) scrollAi();
+}
+function scrollAi() { document.getElementById('aiMessages')?.lastElementChild?.scrollIntoView({ block: 'nearest' }); }
 

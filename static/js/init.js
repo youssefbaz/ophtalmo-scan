@@ -1,274 +1,291 @@
-// ─── HOME NAVIGATION ──────────────────────────────────────────────────────────
+// ─── NAVIGATION ───────────────────────────────────────────────────────────────
+// Une seule source pour le menu latéral, la barre du téléphone et les titres.
+const VIEW_TITLES = {
+  'dashboard-medecin': 'Journée', 'today': "Salle d'attente", 'patients': 'Patients', 'agenda': 'Agenda',
+  'questions-medecin': 'Questions', 'ai-assistant': 'Assistant', 'statistiques': 'Statistiques',
+  'unassigned-patients': 'Patients sans médecin', 'patient-profile': 'Dossier patient', 'liste-patients-anon': 'Liste des patients',
+  'dashboard-patient': 'Accueil', 'mes-rdv': 'Mes rendez-vous', 'mes-documents': 'Mes documents',
+  'mes-questions': 'Questions au médecin', 'mes-messages': 'Messages',
+  'admin-dashboard': 'Tableau de bord', 'admin-pending': 'Comptes en attente', 'admin-users': 'Utilisateurs',
+  'admin-patients': 'Patients', 'admin-create-medecin': 'Créer un médecin', 'admin-create-patient': 'Créer un patient',
+  'admin-trash': 'Corbeille', 'admin-security': 'Sécurité', 'settings': 'Paramètres',
+};
+
+// short : libellé de la barre du téléphone (4 entrées + Menu).
+const NAV = {
+  medecin: [
+    { view: 'dashboard-medecin', icon: 'clock', short: 'Journée' },
+    { view: 'today', icon: 'waiting' },
+    { view: 'patients', icon: 'users', short: 'Patients' },
+    { view: 'agenda', icon: 'calendar', short: 'Agenda' },
+    { view: 'questions-medecin', icon: 'message', short: 'Questions' },
+    { view: 'ai-assistant', icon: 'sparkle' },
+    { view: 'statistiques', icon: 'chart' },
+  ],
+  admin: [
+    { view: 'admin-dashboard', icon: 'activity', short: 'Accueil' },
+    { view: 'admin-pending', icon: 'clock', short: 'En attente', id: 'pendingBadge' },
+    { view: 'admin-users', icon: 'user', short: 'Utilisateurs' },
+    { view: 'admin-patients', icon: 'users', short: 'Patients' },
+    { view: 'admin-trash', icon: 'trash' },
+    { view: 'admin-security', icon: 'shield' },
+  ],
+  patient: [
+    { view: 'dashboard-patient', icon: 'home', short: 'Accueil' },
+    { view: 'mes-rdv', icon: 'calendar', short: 'Rendez-vous' },
+    { view: 'mes-documents', icon: 'file' },
+    { view: 'mes-questions', icon: 'message', short: 'Questions' },
+    { view: 'mes-messages', icon: 'mail', short: 'Messages' },
+  ],
+};
+// Une page sans entrée propre garde son parent allumé dans le menu.
+const NAV_PARENT = { 'patient-profile': 'patients', 'unassigned-patients': 'patients', 'liste-patients-anon': 'patients', 'admin-create-medecin': 'admin-users', 'admin-create-patient': 'admin-patients' };
+const _navRole = () => (NAV[USER?.role] ? USER.role : 'medecin');
+
 function goHome() {
   if (!USER) return;
-  if (USER.role === 'medecin' || USER.role === 'assistant') showView('dashboard-medecin');
-  else if (USER.role === 'admin') showView('admin-dashboard');
-  else showView('dashboard-patient');
+  if (USER.role === 'admin') showView('admin-dashboard');
+  else if (USER.role === 'patient') showView('dashboard-patient');
+  else showView('dashboard-medecin');
 }
 
-// ─── APP INIT ─────────────────────────────────────────────────────────────────
+// ─── DÉMARRAGE ────────────────────────────────────────────────────────────────
+let _frameTimer = null, _sse = null;
+
 function initApp() {
-  const roleLabels = {medecin:'Médecin Ophtalmologiste',assistant:'Secrétaire Médicale',patient:'Espace Patient',admin:'Administrateur'};
-  const roleIcons  = {medecin:'&#128065;', assistant:'&#128203;', patient:'&#128100;', admin:'&#9881;'};
-  document.getElementById('topbarUser').textContent = USER.prenom + ' ' + USER.nom;
+  if (_resumeSession()) return;
+  const roleLabels = { medecin: 'Ophtalmologiste', assistant: 'Secrétariat', patient: 'Espace patient', admin: 'Administration' };
+  const prefix = USER.role === 'medecin' && !/^dr\b/i.test(USER.prenom || '') ? 'Dr ' : '';
+  document.getElementById('topbarUser').textContent = `${prefix}${USER.prenom || ''} ${USER.nom || ''}`.trim();
   document.getElementById('topbarRole').textContent = roleLabels[USER.role] || USER.role;
-  document.getElementById('roleDot').className = 'role-dot ' + USER.role;
-  document.getElementById('sidebarRole').textContent = roleLabels[USER.role] || USER.role;
-  // Dynamic logo icon based on role
-  const logoEl = document.getElementById('sidebarLogoIcon');
-  if (logoEl) logoEl.innerHTML = roleIcons[USER.role] || '&#128065;';
+  document.getElementById('globalSearchWrap').hidden = USER.role !== 'medecin';
+  document.getElementById('globalSearchKey').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K';
+  window._selPats = [];
 
   buildSidebar();
   loadNotifications();
   if (USER.role === 'medecin') {
-    api('/api/medecins').then(list => { MEDECINS = list || []; });
-    document.getElementById('globalSearchWrap').style.display = 'block';
+    api('/api/medecins', 'GET', null, { background: true }).then(list => { MEDECINS = Array.isArray(list) ? list : []; });
+    loadPatientsSidebar();
   }
-
-  if (USER.role === 'medecin') {
-    showView('dashboard-medecin');
-    _updateTodayBadge();
-    setInterval(_updateTodayBadge, 60000);
-  } else if (USER.role === 'admin') {
-    showView('admin-dashboard');
-  } else {
-    showView('dashboard-patient');
-  }
-
-  // Prefer SSE for real-time notifications; fall back to polling if unavailable.
-  if (typeof EventSource !== 'undefined') {
-    let _sseSource = null;
-    function _connectSSE() {
-      if (_sseSource) { _sseSource.close(); _sseSource = null; }
-      _sseSource = new EventSource('/api/stream/notifications');
-      _sseSource.addEventListener('notifications', () => loadNotifications());
-      // Server closes after 5 min and sends a 'reconnect' event — reconnect immediately
-      _sseSource.addEventListener('reconnect', () => {
-        _sseSource.close(); _sseSource = null;
-        _connectSSE();
-      });
-      _sseSource.onerror = () => {
-        _sseSource.close(); _sseSource = null;
-        setTimeout(_connectSSE, 30000);
-      };
-    }
-    _connectSSE();
-  } else {
-    setInterval(loadNotifications, 30000);
-  }
+  // F5 garde la page ouverte, si c'est le même compte.
+  const h = history.state;
+  if (h?.v && h.uid === USER.id) { if (h.pid) currentPatientId = h.pid; showView(h.v, null, { history: 'replace' }); }
+  else showView(NAV[_navRole()][0].view, null, { history: 'replace' });
+  refreshFrame();
+  clearInterval(_frameTimer);
+  _frameTimer = setInterval(refreshFrame, 60000);
+  _connectNotifStream();
 }
 
+// Notifications en direct (SSE) ; à défaut, interrogation toutes les 30 s.
+function _connectNotifStream() {
+  if (_sse) { _sse.close(); _sse = null; }
+  if (typeof EventSource === 'undefined') { setInterval(() => USER && !sessionLocked() && loadNotifications(), 30000); return; }
+  const src = _sse = new EventSource('/api/stream/notifications');
+  src.addEventListener('notifications', () => { if (USER && !sessionLocked()) { loadNotifications(); refreshFrame(); } });
+  src.addEventListener('reconnect', () => { if (_sse === src && USER && !sessionLocked()) _connectNotifStream(); });
+  src.onerror = () => {
+    src.close();
+    if (_sse !== src) return;
+    _sse = null;
+    setTimeout(() => { if (USER && !_sse && !sessionLocked()) _connectNotifStream(); }, 30000);
+  };
+}
+
+// ─── CADRE ────────────────────────────────────────────────────────────────────
 function buildSidebar() {
-  let html = '';
-  if (USER.role === 'medecin') {
-    html = `
-      <div class="nav-section">
-        <div class="nav-section-label">Navigation</div>
-        <button class="nav-btn" onclick="showView('dashboard-medecin')">📊 ${t('Tableau de bord')}</button>
-        <button class="nav-btn" id="navToday" onclick="showView('today')">🏥 ${t("Salle d'attente")}</button>
-        <button class="nav-btn" onclick="showView('agenda')">📅 ${t('Agenda & RDV')}</button>
-        <button class="nav-btn" onclick="showView('questions-medecin')">💬 ${t('Questions patients')}</button>
-        <button class="nav-btn" onclick="showView('ai-assistant')">🤖 ${t('Assistant IA')}</button>
-        <button class="nav-btn" onclick="showView('statistiques')">📈 ${t('Statistiques')}</button>
-        <button class="nav-btn" onclick="showView('unassigned-patients')">👥 ${t('Patients sans médecin')}</button>
-      </div>
-      <div class="nav-section">
-        <div class="nav-section-label" style="display:flex;align-items:center;justify-content:space-between;padding-right:10px">
-          ${t('Patients')}
-          <div style="display:flex;gap:4px">
-            <button class="btn btn-sm btn-ghost" style="padding:3px 8px;font-size:11px" onclick="openAddPatient()">+ ${t('Ajouter')}</button>
-            <button class="btn btn-sm btn-ghost" style="padding:3px 8px;font-size:11px" onclick="openImport()">↑ ${t('Importer')}</button>
-          </div>
-        </div>
-      </div>
-      <div class="sidebar-patient-section">
-        <div class="sidebar-patient-search">
-          <input type="text" placeholder="${t('Rechercher un patient...')}" oninput="searchPatients(this.value)">
-        </div>
-        <div style="padding:4px 8px 0">
-          <select id="patientQuickSelect" class="input" style="font-size:12px;width:100%;padding:5px 8px"
-                  onchange="if(this.value){loadPatient(this.value);this.value=''}">
-            <option value="">⚡ ${t('Accès rapide')}…</option>
-          </select>
-        </div>
-        <div style="display:flex;gap:4px;padding:4px 8px 0;align-items:center">
-          <button id="btnMesPatients" class="btn btn-sm btn-primary" style="flex:1;justify-content:center;font-size:11px" onclick="setSidebarFilter(false)">${t('Mes patients')}</button>
-          <button id="btnTousPatients" class="btn btn-sm btn-ghost" style="flex:1;justify-content:center;font-size:11px" onclick="setSidebarFilter(true)">${t('Tous')}</button>
-          <button class="btn btn-ghost btn-sm" style="padding:2px 7px;font-size:14px;line-height:1" title="Défiler vers le haut"
-                  onclick="document.getElementById('patientListSidebar').scrollBy({top:-120,behavior:'smooth'})">↑</button>
-          <button class="btn btn-ghost btn-sm" style="padding:2px 7px;font-size:14px;line-height:1" title="Défiler vers le bas"
-                  onclick="document.getElementById('patientListSidebar').scrollBy({top:120,behavior:'smooth'})">↓</button>
-        </div>
-        <div style="padding:3px 8px 2px;display:flex;justify-content:flex-end">
-          <button id="btnSelectAll" class="btn btn-ghost btn-sm" style="font-size:10px;padding:2px 8px"
-                  onclick="toggleSelectAllPatients()">☐ ${t('Tout sélectionner')}</button>
-        </div>
-        <div class="patient-list-scroll" id="patientListSidebar"></div>
-        <div id="patientActionBar" style="display:none;border-top:1px solid var(--border);padding:8px;background:var(--card)">
-          <div style="font-size:11px;color:var(--teal2);font-weight:600;margin-bottom:6px" id="patActionLabel">✔ 0 sélectionné(s)</div>
-          <div style="display:flex;gap:5px;flex-wrap:wrap">
-            <button class="btn btn-primary btn-sm pat-action-single" style="font-size:11px" onclick="loadPatient((window._selPats||[])[0]?.id)">👁 Voir</button>
-            <button class="btn btn-ghost btn-sm pat-action-single" style="font-size:11px" onclick="_sidebarEditPatient()">✏ Modifier</button>
-            <button class="btn btn-ghost btn-sm pat-action-single" style="font-size:11px" onclick="openMessageModal((window._selPats||[])[0]?.id,'','')">✉ Message</button>
-            <button class="btn btn-sm" style="font-size:11px;background:var(--red-dim);color:var(--red);border-color:rgba(239,68,68,.3)" onclick="deleteSelectedPatients()">🗑 Supprimer</button>
-          </div>
-        </div>
-      </div>`;
-  } else if (USER.role === 'admin') {
-    html = `
-      <div class="nav-section">
-        <div class="nav-section-label">${t('Administration')}</div>
-        <button class="nav-btn" onclick="showView('admin-dashboard')">📊 ${t('Tableau de bord')}</button>
-        <button class="nav-btn" id="navAdminPending" onclick="showView('admin-pending')">⏳ ${t('Comptes en attente')} <span id="pendingBadge" style="background:var(--amber);color:#000;border-radius:10px;padding:1px 7px;font-size:11px;margin-left:4px;display:none"></span></button>
-        <button class="nav-btn" onclick="showView('admin-users')">👥 ${t('Tous les utilisateurs')}</button>
-        <button class="nav-btn" onclick="showView('admin-create-medecin')">🩺 ${t('Créer un médecin')}</button>
-        <button class="nav-btn" onclick="showView('admin-create-patient')">🧑 ${t('Créer un patient')}</button>
-        <button class="nav-btn" onclick="showView('admin-patients')">🗂 ${t('Gestion patients')}</button>
-        <button class="nav-btn" onclick="showView('admin-trash')">🗑️ ${t('Corbeille')}</button>
-        <button class="nav-btn" onclick="showView('admin-security')">🔐 ${t('Sécurité')}</button>
-      </div>`;
-  } else {
-    html = `
-      <div class="nav-section">
-        <div class="nav-section-label">${t('Mon espace')}</div>
-        <button class="nav-btn" onclick="showView('dashboard-patient')">🏠 Accueil</button>
-        <button class="nav-btn" onclick="showView('mes-rdv')">📅 ${t('Mes rendez-vous')}</button>
-        <button class="nav-btn" onclick="showView('mes-documents')">📎 ${t('Mes documents')}</button>
-        <button class="nav-btn" onclick="showView('mes-questions')">💬 ${t('Questions au médecin')}</button>
-        <button class="nav-btn" id="navMesMessages" onclick="showView('mes-messages')">✉ ${t('Messages')}</button>
-      </div>`;
-  }
-  document.getElementById('sidebarNav').innerHTML = html;
-  if (USER.role === 'medecin') loadPatientsSidebar();
-  if (USER.role === 'admin') _updatePendingBadge();
+  const role = _navRole();
+  document.getElementById('sidebarNav').innerHTML = `
+    <nav class="nav" aria-label="${t('Navigation principale')}">
+      ${NAV[role].map(n => `
+        <button type="button" class="nav-btn" data-view="${n.view}" onclick="showView('${n.view}')">${icon(n.icon)}${t(VIEW_TITLES[n.view])}<span class="nav-count" data-count="${n.view}"${n.id ? ` id="${n.id}"` : ''}></span></button>`).join('')}
+    </nav>
+    ${role === 'medecin' ? `
+    <section class="day" aria-labelledby="dayTitle">
+      <h2 class="day-title" id="dayTitle"></h2>
+      <ul class="day-list" id="dayList"></ul>
+    </section>` : ''}`;
   buildBottomNav();
+  _markActiveNav();
+  _renderDayList();
+  Object.entries(_navCounts).forEach(([v, n]) => setNavCount(v, n));
 }
 
 function buildBottomNav() {
-  const nav = document.getElementById('bottomNav');
-  if (!nav) return;
-  let items = [];
-  if (USER.role === 'medecin') {
-    items = [
-      { view: 'dashboard-medecin', icon: '📊', label: t('Accueil') },
-      { view: 'today',             icon: '🏥', label: t('Salle att.'), id: 'bniToday' },
-      { view: 'agenda',            icon: '📅', label: t('Agenda') },
-      { view: 'ai-assistant',      icon: '🤖', label: t('IA') },
-      { view: 'settings',          icon: '⚙',  label: t('Réglages') },
-    ];
-  } else if (USER.role === 'admin') {
-    items = [
-      { view: 'admin-dashboard', icon: '📊', label: t('Accueil') },
-      { view: 'admin-pending',   icon: '⏳', label: t('En attente'), id: 'bniPending' },
-      { view: 'admin-users',     icon: '👥', label: t('Utilisateurs') },
-      { view: 'settings',        icon: '⚙',  label: t('Réglages') },
-    ];
-  } else {
-    items = [
-      { view: 'dashboard-patient', icon: '🏠', label: t('Accueil') },
-      { view: 'mes-rdv',           icon: '📅', label: t('RDV') },
-      { view: 'mes-questions',     icon: '💬', label: t('Questions') },
-      { view: 'mes-messages',      icon: '✉',  label: t('Messages') },
-      { view: 'settings',          icon: '⚙',  label: t('Réglages') },
-    ];
+  document.getElementById('bottomNav').innerHTML = NAV[_navRole()].filter(n => n.short).map(n => `
+    <button type="button" class="bottom-nav-item" data-view="${n.view}" onclick="showView('${n.view}')">
+      <span class="bni-icon">${icon(n.icon, 21)}<span class="bni-count" data-count="${n.view}"></span></span><span>${t(n.short)}</span>
+    </button>`).join('') + `
+    <button type="button" class="bottom-nav-item" onclick="toggleMobileSidebar()" aria-controls="sidebar"><span class="bni-icon">${icon('menu', 21)}</span><span>${t('Menu')}</span></button>`;
+}
+
+function _markActiveNav() {
+  const active = NAV_PARENT[currentView] || currentView;
+  document.querySelectorAll('.nav-btn[data-view], .bottom-nav-item[data-view]').forEach(b => {
+    if (b.dataset.view === active) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+}
+
+/** setNavCount(view, n) : nombre d'éléments en attente, menu latéral et téléphone. 0 = rien. */
+const _navCounts = {};
+function setNavCount(view, n) {
+  _navCounts[view] = n;
+  document.querySelectorAll(`[data-count="${view}"]`).forEach(el => {
+    el.textContent = n > 0 ? (n > 99 ? '99+' : n) : '';
+    el.style.display = '';
+  });
+}
+
+/**
+ * refreshFrame() : recharge les compteurs et la liste du jour. Appelé au démarrage,
+ * chaque minute, et après toute écriture (voir api()). Rien à faire dans les écrans.
+ */
+async function refreshFrame() {
+  if (!USER || sessionLocked()) return;
+  if (USER.role === 'admin') {
+    const s = await api('/api/admin/stats');
+    if (s && !s.error && !sessionLocked()) setNavCount('admin-pending', s.pending || 0);
+    return;
   }
-  nav.innerHTML = items.map(it => `
-    <button class="bottom-nav-item" data-view="${it.view}"
-            onclick="showView('${it.view}')"
-            ${it.id ? `id="${it.id}"` : ''}>
-      <span class="bni-icon">${it.icon}</span>
-      <span class="bni-label">${it.label}</span>
-      ${it.badge ? `<span class="bni-badge" id="${it.badge}"></span>` : ''}
-    </button>`).join('');
+  if (USER.role !== 'medecin') return;
+  const rdvs = await api('/api/rdv');
+  if (!Array.isArray(rdvs) || sessionLocked()) return;
+  window._frameRdvs = rdvs;
+  const today = todayISO();
+  setNavCount('today', rdvs.filter(r => r.date === today && r.statut === 'arrivé').length);
+  setNavCount('agenda', rdvs.filter(r => r.date >= today && ['en_attente', 'programmé'].includes(r.statut)).length);
+  _renderDayList();
 }
 
-// ─── VIEWS ROUTER ─────────────────────────────────────────────────────────────
-function goBack() {
-  if (_viewHistory.length < 2) return;
-  _viewHistory.pop(); // remove current
-  const prev = _viewHistory.pop(); // get previous
-  if (prev) showView(prev.viewId, prev.title, true);
+function _renderDayList() {
+  const list = document.getElementById('dayList');
+  if (!list) return;
+  const lang = { ar: 'ar', en: 'en-GB' }[typeof _currentLang === 'undefined' ? 'fr' : _currentLang] || 'fr-FR';
+  document.getElementById('dayTitle').textContent = new Date().toLocaleDateString(lang, { weekday: 'long', day: 'numeric', month: 'long' });
+  if (!window._frameRdvs) { list.innerHTML = ''; return; }
+  const today = todayISO();
+  const rows = window._frameRdvs.filter(r => r.date === today && r.statut !== 'annulé').sort((a, b) => (a.heure || '').localeCompare(b.heure || ''));
+  // « Vu » : même règle que la page Journée (terminé, ou consultation enregistrée aujourd'hui).
+  const seen = new Set((window._sidebarPatients || []).filter(p => p.last_consult === today).map(p => p.id));
+  const openPid = currentView === 'patient-profile' ? currentPatientId : null;
+  list.innerHTML = rows.map(r => {
+    const name = `${r.patient_prenom || ''} ${r.patient_nom || ''}`.trim();
+    return `<li><button type="button" class="day-item${r.statut === 'terminé' || seen.has(r.patient_id) ? ' is-done' : ''}" data-pid="${escA(r.patient_id)}" title="${escA(name)}"${r.patient_id === openPid ? ' aria-current="true"' : ''}><span class="day-time">${escH(r.heure)}</span><span class="day-name">${escH(name)}</span></button></li>`;
+  }).join('') || `<li class="day-empty">${t('Aucun rendez-vous')}</li>`;
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('.day-item[data-pid]');
+  if (b) loadPatient(b.dataset.pid);
+});
+
+// ─── ROUTEUR ──────────────────────────────────────────────────────────────────
+// L'historique est celui du navigateur : le bouton Retour de la page et celui du navigateur font la même chose.
+let _navSeq = 0;
+const _navKeys = {};
+/**
+ * navToken(key) → live() : protège tout ce qui suit un await.
+ *   const live = navToken('messages'); const res = await api(…); if (!live()) return;
+ * live() devient faux dès qu'on change d'écran ou de patient, ou que la session finit. Avec une clé, il devient
+ * faux aussi quand un appel plus récent a pris la même clé : la dernière demande gagne toujours.
+ */
+function navToken(key) {
+  const n = _navSeq, k = key ? (_navKeys[key] = (_navKeys[key] || 0) + 1) : 0;
+  return () => n === _navSeq && (!key || _navKeys[key] === k) && !sessionLocked();
 }
 
-function showView(viewId, title, _fromBack) {
+function goBack() { if (history.state?.d > 0) history.back(); }
+addEventListener('popstate', e => {
+  const st = e.state;
+  if (!USER || !currentView || !st?.v || st.uid !== USER.id) return;
+  const open = _topOverlay();
+  if (sessionLocked() || open) {   // Retour ferme d'abord le dialogue ouvert, avec la même question qu'Échap
+    history.pushState(_navState, '');
+    if (open) _dismissOverlay(open);
+    return;
+  }
+  // Dossier supprimé depuis : on passe au précédent.
+  if (st.pid && window._sidebarPatients && !window._sidebarPatients.some(p => p.id === st.pid)) { if (st.d > 0) history.back(); else goHome(); return; }
+  if (st.pid) currentPatientId = st.pid;
+  _navState = st;
+  showView(st.v, null, { history: 'none' });
+});
+let _navState = null;
+
+function _patientTitle(pid) {
+  const p = window._currentPatient?.id === pid ? window._currentPatient : (window._sidebarPatients || []).find(x => x.id === pid);
+  return p ? _ptName(p) : null;
+}
+
+/**
+ * showView(viewId, title) → Promise<boolean> : affiche un écran (vrai s'il est dessiné et toujours ouvert).
+ * Chaque écran reçoit son propre conteneur : une réponse lente d'un écran quitté ne peut pas écraser le suivant.
+ * showView(currentView) recharge l'écran sans perdre la position de défilement.
+ */
+function showView(viewId, title, { history: mode = 'push' } = {}) {
   closeMobileSidebar();
-  if (!USER) return;
-  const role = USER.role;
-  const adminViews = new Set(['admin-dashboard','admin-pending','admin-users','admin-create-medecin','admin-create-patient','admin-patients','admin-trash','admin-security']);
-  const patientViews = new Set(['dashboard-patient','mes-rdv','mes-documents','mes-questions','mes-messages']);
-  const medecinViews = new Set(['dashboard-medecin','today','agenda','questions-medecin','ai-assistant','statistiques','unassigned-patients','patient-profile','liste-patients-anon']);
-  const allowed = (role === 'admin') ? adminViews
-                : (role === 'patient') ? patientViews
-                : medecinViews;
-  const shared = new Set(['settings']);
-  if (!allowed.has(viewId) && !shared.has(viewId)) {
-    _viewHistory = [];
-    viewId = (role === 'admin') ? 'admin-dashboard'
-           : (role === 'patient') ? 'dashboard-patient'
-           : 'dashboard-medecin';
-    _fromBack = false;
+  if (!USER || sessionLocked()) return Promise.resolve(false);
+  const role = _navRole();
+  const extra = { medecin: ['unassigned-patients', 'patient-profile', 'liste-patients-anon'], admin: ['admin-create-medecin', 'admin-create-patient'], patient: [] }[role];
+  if ((viewId === 'patient-profile' && !currentPatientId) || (viewId !== 'settings' && !extra.includes(viewId) && !NAV[role].some(n => n.view === viewId))) {
+    viewId = NAV[role][0].view;
+    title = null;
   }
-  if (!_fromBack) {
-    // Push to history (max 20 entries, avoid duplicate consecutive)
-    const last = _viewHistory[_viewHistory.length - 1];
-    if (!last || last.viewId !== viewId) {
-      _viewHistory.push({ viewId, title: title || null });
-      if (_viewHistory.length > 20) _viewHistory.shift();
-    }
+  const pid = viewId === 'patient-profile' ? currentPatientId : null;
+  if (pid) title = title || _patientTitle(pid);
+  if (window._currentPatient && window._currentPatient.id !== pid && pid) window._currentPatient = null;
+  const same = _navState && _navState.v === viewId && _navState.pid === pid && _navState.uid === USER.id;
+  if (mode === 'replace' || !_navState) history.replaceState(_navState = { v: viewId, pid, uid: USER.id, d: (mode === 'replace' && history.state?.d) || 0 }, '');
+  else if (mode === 'push' && !same) history.pushState(_navState = { v: viewId, pid, uid: USER.id, d: _navState.d + 1 }, '');
+
+  const content = document.getElementById('mainContent');
+  let root = content.querySelector(':scope > .view-root');
+  const key = viewId + (pid || '');
+  if (!root || root.dataset.view !== key) {
+    root = document.createElement('div');
+    root.className = 'view-root';
+    root.dataset.view = key;
+    root.lang = 'fr';
+    root.innerHTML = skeletonHTML();
+    _navSeq++;
+    content.replaceChildren(root);
+    content.scrollTop = 0;
   }
   currentView = viewId;
-  const titles = {
-    'dashboard-medecin':'Tableau de bord médecin',
-    'dashboard-patient':'Mon espace santé','agenda':'Agenda & Rendez-vous',
-    'questions-medecin':'Questions des patients','ai-assistant':'Assistant IA Ophtalmologie',
-    'patient-profile':'Dossier patient','liste-patients-anon':'Liste des patients',
-    'mes-rdv':'Mes rendez-vous','mes-documents':'Mes documents','mes-questions':'Questions au médecin',
-    'mes-messages':'Messages du médecin',
-    'today': "Salle d'attente — Aujourd'hui",
-    'admin-dashboard':'Tableau de bord — Administration',
-    'admin-pending':'Comptes en attente de validation',
-    'admin-users':'Gestion des utilisateurs',
-    'admin-trash':'Corbeille — Dossiers supprimés',
-    'admin-security':'Événements de sécurité',
-    'admin-create-medecin':'Créer un compte médecin',
-    'admin-create-patient':'Créer un dossier patient',
-    'settings':'Paramètres',
-    'statistiques':'Statistiques',
-    'unassigned-patients':'Patients sans médecin'
-  };
-  document.getElementById('topbarTitle').textContent = title || t(titles[viewId] || viewId);
-  // Back button
-  const backBtn = document.getElementById('topbarBackBtn');
-  if (backBtn) backBtn.style.display = _viewHistory.length > 1 ? 'flex' : 'none';
-  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-  document.querySelectorAll('.bottom-nav-item').forEach(b => {
-    b.classList.toggle('active', b.dataset.view === viewId);
-  });
+  setViewTitle(title);
+  document.getElementById('topbarBackBtn').disabled = !(_navState.d > 0);
+  _markActiveNav();
+  _renderDayList();
 
-  // Render view
-  const c = document.getElementById('mainContent');
-  if (viewId === 'dashboard-medecin') renderDashboardMedecin(c);
-  else if (viewId === 'dashboard-patient') renderDashboardPatient(c);
-  else if (viewId === 'agenda') renderAgenda(c);
-  else if (viewId === 'questions-medecin') renderQuestionsMedecin(c);
-  else if (viewId === 'ai-assistant') renderAiAssistant(c);
-  else if (viewId === 'patient-profile') renderPatientProfile(c, currentPatientId);
-  else if (viewId === 'liste-patients-anon') renderListePatientsAnon(c);
-  else if (viewId === 'mes-rdv') renderMesRdv(c);
-  else if (viewId === 'mes-documents') renderMesDocuments(c);
-  else if (viewId === 'mes-questions') renderMesQuestions(c);
-  else if (viewId === 'mes-messages') renderMesMessages(c);
-  else if (viewId === 'today') renderTodayView(c);
-  else if (viewId === 'admin-dashboard') renderAdminDashboard(c);
-  else if (viewId === 'admin-pending') renderAdminPending(c);
-  else if (viewId === 'admin-users') renderAdminUsers(c);
-  else if (viewId === 'admin-create-medecin') renderAdminCreateMedecin(c);
-  else if (viewId === 'admin-create-patient') renderAdminCreatePatient(c);
-  else if (viewId === 'admin-patients') renderAdminPatients(c);
-  else if (viewId === 'admin-trash') renderAdminTrash(c);
-  else if (viewId === 'admin-security') renderAdminSecurityEvents(c);
-  else if (viewId === 'settings') renderSettings(c);
-  else if (viewId === 'statistiques') renderStatistiques(c);
-  else if (viewId === 'unassigned-patients') renderUnassignedPatients(c);
+  const render = {
+    'dashboard-medecin': renderDashboardMedecin, 'dashboard-patient': renderDashboardPatient, 'agenda': renderAgenda,
+    'questions-medecin': renderQuestionsMedecin, 'ai-assistant': renderAiAssistant, 'patients': renderPatients,
+    'patient-profile': c => renderPatientProfile(c, currentPatientId), 'liste-patients-anon': renderListePatientsAnon,
+    'mes-rdv': renderMesRdv, 'mes-documents': renderMesDocuments, 'mes-questions': renderMesQuestions, 'mes-messages': renderMesMessages,
+    'today': renderTodayView, 'admin-dashboard': renderAdminDashboard, 'admin-pending': renderAdminPending, 'admin-users': renderAdminUsers,
+    'admin-create-medecin': renderAdminCreateMedecin, 'admin-create-patient': renderAdminCreatePatient, 'admin-patients': renderAdminPatients,
+    'admin-trash': renderAdminTrash, 'admin-security': renderAdminSecurityEvents, 'settings': renderSettings,
+    'statistiques': renderStatistiques, 'unassigned-patients': renderUnassignedPatients,
+  }[viewId];
+  if (['patients', 'settings'].includes(viewId)) root.lang = _currentLang;   // écrans traduits
+  const live = navToken();
+  return Promise.resolve().then(() => render(root)).then(() => {
+    if (live() && pid) setViewTitle(_patientTitle(pid));
+    return live();
+  }).catch(err => {
+    if (!live()) return false;
+    console.error('showView', viewId, err);
+    const known = /introuvable|non trouvé|refusé/i.test(err.message || '');   // le serveur a répondu : réessayer n'y changera rien
+    root.innerHTML = `<header class="page-head"><h1 class="page-title">${escH(title || t(VIEW_TITLES[viewId]))}</h1></header><div class="empty">${known && pid
+      ? `<h2 class="empty-title">${t("Ce dossier n'est pas accessible")}</h2><p class="empty-text">${t("Il a été supprimé, ou il est suivi par un autre médecin.")}</p><button type="button" class="btn" onclick="showView('patients')">${t('Voir les patients')}</button>`
+      : `<h2 class="empty-title">${t("Cette page n'a pas pu s'afficher")}</h2><p class="empty-text">${t('Vérifiez votre connexion, puis réessayez.')}</p><button type="button" class="btn" onclick="showView(currentView)">${icon('refresh', 15)}${t('Réessayer')}</button>`}</div>`;
+    return false;
+  });
 }
 
+/** Titre de l'onglet du navigateur, et titre de secours si la page n'a pas de h1. */
+function setViewTitle(title) {
+  const txt = title || t(VIEW_TITLES[currentView] || 'OphtalmoScan');
+  document.getElementById('topbarTitle').textContent = txt;
+  document.title = `${txt} · OphtalmoScan`;
+}

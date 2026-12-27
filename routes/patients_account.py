@@ -4,7 +4,7 @@ routes/patients_account.py — Patient account management, invitations, and assi
 import uuid, logging
 from flask import Blueprint, request, jsonify
 from database import get_db, current_user, log_audit
-from security_utils import decrypt_patient
+from security_utils import decrypt_patient, encrypt_field
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +39,9 @@ def create_patient_account(pid):
         return jsonify({"error": "Ce patient a déjà un compte"}), 409
 
     data     = request.json or {}
+    patient  = decrypt_patient(dict(p))
     username = (data.get('username') or
-                f"patient.{p['prenom'].lower().replace(' ','-')}.{p['nom'].lower().replace(' ','-')}")
+                f"patient.{patient['prenom'].lower().replace(' ','-')}.{patient['nom'].lower().replace(' ','-')}")
     password = data.get('password') or str(uuid.uuid4())[:10]
 
     base_username = username
@@ -48,9 +49,6 @@ def create_patient_account(pid):
     while db.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone():
         username = f"{base_username}{counter}"
         counter += 1
-
-    # Decrypt PII before use — p['email'] is stored as a Fernet token
-    patient = decrypt_patient(dict(p))
 
     # Allow the doctor to override / update the email in the same request
     email_to_use = (data.get('email') or '').strip() or patient.get('email', '')
@@ -65,7 +63,8 @@ def create_patient_account(pid):
     uid = "U" + str(uuid.uuid4())[:6].upper()
     db.execute(
         "INSERT INTO users (id, username, password_hash, role, nom, prenom, patient_id, status) VALUES (?,?,?,?,?,?,?,?)",
-        (uid, username, generate_password_hash(password), 'patient', p['nom'], p['prenom'], pid, 'active')
+        (uid, username, generate_password_hash(password), 'patient',
+         encrypt_field(patient['nom'] or ''), encrypt_field(patient['prenom'] or ''), pid, 'active')
     )
     db.commit()
 
@@ -143,7 +142,7 @@ def send_patient_invite(pid):
     patient = decrypt_patient(dict(p))
     email   = patient.get('email', '').strip()
     if not email or '@' not in email:
-        return jsonify({"error": "Ce patient n'a pas d'adresse email enregistrée."}), 400
+        return jsonify({"error": "Ce patient n'a pas d'adresse e-mail enregistrée."}), 400
 
     existing = db.execute("SELECT id FROM users WHERE patient_id=?", (pid,)).fetchone()
     if existing:
@@ -158,37 +157,21 @@ def send_patient_invite(pid):
     )
     db.commit()
 
+    invite_url = f"{request.host_url.rstrip('/')}/?invite={token}"
     try:
-        import html as _html
-        from email_notif import send_email
-        host       = request.host_url.rstrip('/')
-        invite_url = f"{host}/?invite={token}"
-        h_prenom   = _html.escape(patient['prenom'])
-        h_nom      = _html.escape(patient['nom'])
-        body = f"""
-<html><body style="font-family:Arial,sans-serif;color:#222;background:#f5f5f5;padding:24px">
-<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08)">
-  <div style="background:#0e7a76;padding:22px 28px">
-    <div style="font-size:22px;font-weight:bold;color:#fff">👁 OphtalmoScan</div>
-    <div style="font-size:13px;color:rgba(255,255,255,.8);margin-top:4px">Votre espace patient</div>
-  </div>
-  <div style="padding:28px">
-    <h2 style="color:#0e7a76;margin-top:0">Créez votre compte patient</h2>
-    <p>Bonjour <strong>{h_prenom} {h_nom}</strong>,</p>
-    <p>Votre médecin vous invite à créer votre compte sur OphtalmoScan pour accéder à votre dossier médical en ligne.</p>
-    <div style="text-align:center;margin:24px 0">
-      <a href="{invite_url}" style="background:#0e7a76;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">
-        Créer mon compte
-      </a>
-    </div>
-    <p style="color:#6b7280;font-size:13px">Ce lien est valable 72 heures et ne peut être utilisé qu'une seule fois.</p>
-    <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0">
-    <p style="color:#9ca3af;font-size:11px;margin:0">— OphtalmoScan · Ce message est généré automatiquement</p>
-  </div>
-</div>
-</body></html>"""
-        send_email(email, "Invitation à créer votre compte OphtalmoScan", body)
+        from html import escape
+        from email_notif import send_email, email_html
+        body = email_html(
+            "Créez votre espace patient",
+            f"<p>Bonjour {escape(patient['prenom'] or '')} {escape(patient['nom'] or '')},</p>"
+            "<p>Votre médecin vous invite à ouvrir votre espace OphtalmoScan. Vous y verrez vos rendez-vous et pourrez lui écrire.</p>",
+            button=("Créer mon compte", invite_url),
+            note="Ce lien est valable 72 heures et sert une seule fois.")
+        sent = send_email(email, "Invitation à créer votre compte OphtalmoScan", body)
     except Exception:
-        pass
+        logger.exception("Invitation e-mail failed for patient %s", pid)
+        sent = False
 
-    return jsonify({"ok": True})
+    # Not sent: the doctor gets the link to hand it over himself.
+    return jsonify({"ok": True, "email_sent": True} if sent else
+                   {"ok": True, "email_sent": False, "invite_url": invite_url})

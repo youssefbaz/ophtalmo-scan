@@ -6,7 +6,7 @@ Endpoints:
   POST /api/consent/grant                — grant a consent type
   POST /api/consent/revoke               — revoke a previously granted consent
 """
-import datetime
+import datetime, uuid
 from flask import Blueprint, request, jsonify
 from database import get_db, current_user, log_audit
 from security_utils import sanitize, get_client_ip, get_user_agent
@@ -29,23 +29,8 @@ def consent_status(patient_id):
     if not u:
         return jsonify({"error": "Non connecté"}), 401
 
-    # Patients can only see their own consent; doctors see their patients
+    # Access is checked for every URL naming a patient (app.py, _patient_scope_guard).
     db = get_db()
-    if u['role'] == 'patient':
-        pat = db.execute("SELECT * FROM patients WHERE id=?", (patient_id,)).fetchone()
-        if not pat or u.get('patient_id') != patient_id:
-            return jsonify({"error": "Accès refusé"}), 403
-    elif u['role'] in ('medecin', 'admin'):
-        if u['role'] == 'medecin':
-            pat = db.execute(
-                "SELECT id FROM patients WHERE id=? AND medecin_id=?",
-                (patient_id, u['id'])
-            ).fetchone()
-            if not pat:
-                return jsonify({"error": "Patient introuvable ou hors périmètre"}), 403
-    else:
-        return jsonify({"error": "Accès refusé"}), 403
-
     rows = db.execute(
         "SELECT * FROM patient_consents WHERE patient_id=? ORDER BY created_at DESC",
         (patient_id,)
@@ -101,18 +86,7 @@ def consent_grant():
 
     db  = get_db()
     _check_consent_access(db, u, patient_id)
-
-    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    ip  = get_client_ip()
-    db.execute(
-        "INSERT INTO patient_consents (patient_id, user_id, consent_type, granted, granted_at, ip_address, created_at) "
-        "VALUES (?,?,?,1,?,?,?)",
-        (patient_id, u['id'], consent_type, now, ip, now)
-    )
-    log_audit(db, 'consent_granted', u['id'],
-              f"patient_id={patient_id} type={consent_type}",
-              ip_address=ip, user_agent=get_user_agent())
-    db.commit()
+    now = _record_consent(db, u, patient_id, consent_type, True)
     return jsonify({"ok": True, "consent_type": consent_type, "granted": True, "granted_at": now})
 
 
@@ -133,18 +107,7 @@ def consent_revoke():
 
     db  = get_db()
     _check_consent_access(db, u, patient_id)
-
-    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    ip  = get_client_ip()
-    db.execute(
-        "INSERT INTO patient_consents (patient_id, user_id, consent_type, granted, revoked_at, ip_address, created_at) "
-        "VALUES (?,?,?,0,?,?,?)",
-        (patient_id, u['id'], consent_type, now, ip, now)
-    )
-    log_audit(db, 'consent_revoked', u['id'],
-              f"patient_id={patient_id} type={consent_type}",
-              ip_address=ip, user_agent=get_user_agent())
-    db.commit()
+    now = _record_consent(db, u, patient_id, consent_type, False)
     return jsonify({"ok": True, "consent_type": consent_type, "granted": False, "revoked_at": now})
 
 
@@ -157,7 +120,23 @@ def consent_types():
     return jsonify([{"key": k, "label": v} for k, v in CONSENT_TYPES.items()])
 
 
-# ── Internal helper ────────────────────────────────────────────────────────────
+# ── Internal helpers ───────────────────────────────────────────────────────────
+
+def _record_consent(db, u, patient_id, consent_type, granted):
+    """Append one decision (history is never rewritten). Return its time."""
+    now, ip = datetime.datetime.now(), get_client_ip()
+    cid, when = "CNS" + uuid.uuid4().hex[:12].upper(), now.strftime("%Y-%m-%d %H:%M:%S")
+    db.execute(
+        f"INSERT INTO patient_consents (id, patient_id, user_id, consent_type, granted, "
+        f"{'granted_at' if granted else 'revoked_at'}, ip_address, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        # Microseconds: the latest row wins, even when two decisions fall in the same second.
+        (cid, patient_id, u['id'], consent_type, int(granted), when, ip, now.strftime("%Y-%m-%d %H:%M:%S.%f"))
+    )
+    log_audit(db, 'consent_granted' if granted else 'consent_revoked', 'patient_consents', cid, u['id'], patient_id,
+              f"type={consent_type}", ip_address=ip, user_agent=get_user_agent())
+    db.commit()
+    return when
+
 
 def _check_consent_access(db, u, patient_id):
     """Raise 403 if the current user is not allowed to manage this patient's consent."""

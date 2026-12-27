@@ -12,7 +12,7 @@ import os, json, datetime, logging
 from flask import Blueprint, request, jsonify
 from database import get_db, current_user, add_notif, require_role, log_audit, audit_read, medecin_can_access_patient
 from security_utils import decrypt_patient, encrypt_patient_fields, sanitize
-from routes.patients_helpers import _assert_owns_patient, _build_patient, _auto_create_account, _next_patient_id
+from routes.patients_helpers import _assert_owns_patient, _build_patient, _auto_create_account, _next_patient_id, patient_view, HIST_ORDER
 from extensions import limiter
 
 logger = logging.getLogger(__name__)
@@ -47,11 +47,44 @@ def _row_to_patient(row, linked_ids, mid, _df):
         "prenom":        prenom,
         "ddn":           ddn,
         "antecedents":   json.loads(row['antecedents'] or '[]')[:2],
+        "antecedents_total": len(json.loads(row['antecedents'] or '[]')),
         "nb_rdv_urgent": row['nb_rdv_urgent'],
         "medecin_id":    row_mid,
         "linked":        is_linked,
         "last_consult":  row['last_consult'] or '',
     }
+
+
+def _attach_last_measures(db, patients, _df):
+    """Add last acuity / IOP per eye and the number of unanswered questions.
+    One grouped query for each; clinical fields are encrypted, so 'non-empty' is
+    decided after decryption, on the rows of the patients we return.
+    Each value comes with its own date (av_od_date…): it can be older than the last visit."""
+    if not patients:
+        return patients
+    by_id = {p['id']: p for p in patients}
+    for p in patients:
+        p.update(av_od='', av_og='', to_od='', to_og='',
+                 av_od_date='', av_og_date='', to_od_date='', to_og_date='', nb_questions=0)
+    ids = list(by_id)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        marks = ','.join('?' * len(chunk))
+        for r in db.execute(
+            f"SELECT patient_id, date, acuite_od, acuite_og, tension_od, tension_og FROM historique "
+            f"WHERE patient_id IN ({marks}) AND (deleted IS NULL OR deleted=0) ORDER BY {HIST_ORDER}", chunk
+        ):
+            p = by_id[r['patient_id']]
+            for key, col in (('av_od', 'acuite_od'), ('av_og', 'acuite_og'), ('to_od', 'tension_od'), ('to_og', 'tension_og')):
+                if not p[key] and r[col]:
+                    p[key] = _df(r[col]) or ''
+                    p[key + '_date'] = r['date'] if p[key] else ''
+        for r in db.execute(
+            f"SELECT patient_id, COUNT(*) AS n FROM questions "
+            f"WHERE patient_id IN ({marks}) AND statut='en_attente' AND (deleted IS NULL OR deleted=0) GROUP BY patient_id", chunk
+        ):
+            by_id[r['patient_id']]['nb_questions'] = r['n']
+    return patients
 
 
 @bp.route('/api/patients', methods=['GET'])
@@ -107,7 +140,7 @@ def get_patients():
             f"{_LIST_ORDER} LIMIT ? OFFSET ?",
             _params + (per_page, offset)
         ).fetchall()
-        data = [_row_to_patient(r, linked_ids, mid, _df) for r in rows]
+        data = _attach_last_measures(db, [_row_to_patient(r, linked_ids, mid, _df) for r in rows], _df)
         return jsonify({"data": data, "total": total, "page": page,
                         "per_page": per_page,
                         "pages": max(1, (total + per_page - 1) // per_page)})
@@ -133,6 +166,7 @@ def get_patients():
             "prenom":        prenom,
             "ddn":           ddn,
             "antecedents":   json.loads(row['antecedents'] or '[]')[:2],
+        "antecedents_total": len(json.loads(row['antecedents'] or '[]')),
             "nb_rdv_urgent": row['nb_rdv_urgent'],
             "medecin_id":    row_mid,
             "linked":        is_linked,
@@ -143,12 +177,12 @@ def get_patients():
 
     if page is not None:
         offset    = (page - 1) * per_page
-        paginated = result[offset: offset + per_page]
+        paginated = _attach_last_measures(db, result[offset: offset + per_page], _df)
         return jsonify({"data": paginated, "total": total, "page": page,
                         "per_page": per_page,
                         "pages": max(1, (total + per_page - 1) // per_page)})
 
-    return jsonify(result)
+    return jsonify(_attach_last_measures(db, result, _df))
 
 
 # ─── GET ONE ───────────────────────────────────────────────────────────────────
@@ -169,18 +203,7 @@ def get_patient(pid):
     audit_read(db, 'patients', pid, pid)
 
     if u['role'] == 'patient':
-        patient_view = dict(p)
-        patient_view['historique'] = [
-            {
-                "date":       h["date"],
-                "motif":      h["motif"],
-                "traitement": h["traitement"],
-                "acuite_od":  h.get("acuite_od", ""),
-                "acuite_og":  h.get("acuite_og", "")
-            }
-            for h in p["historique"]
-        ]
-        return jsonify(patient_view)
+        return jsonify(patient_view(p, u))
 
     return jsonify(p)
 
@@ -259,6 +282,10 @@ def update_patient(pid):
     ).fetchone():
         return jsonify({"error": "Non trouvé"}), 404
     data = request.json or {}
+    if 'sexe' not in data:  # an empty string is an answer ('Non renseigné'), a missing key is not
+        data['sexe'] = db.execute("SELECT sexe FROM patients WHERE id=?", (pid,)).fetchone()['sexe'] or ''
+    if not sanitize(data.get("nom", ""), max_len=100) or not sanitize(data.get("prenom", ""), max_len=100):
+        return jsonify({"error": "Le nom et le prénom sont obligatoires"}), 400
     ddn_plain = sanitize(data.get("ddn", ""), max_len=20)
     try:
         birth_year = int(ddn_plain[:4]) if len(ddn_plain) >= 4 else 0
@@ -370,6 +397,12 @@ def assigner_medecin(pid):
     return jsonify({"ok": True})
 
 
+# Everything tied to a patient by patient_id. A new table with that column must be added here:
+# tests/test_patient_access.py compares this list with the schema.
+_PATIENT_TABLES = ("historique", "ordonnances", "documents", "questions", "messages", "conversations", "notifications",
+                   "rdv", "ivt", "suivi_postop", "patient_consents", "patient_doctors", "patient_invitations")
+
+
 # ─── GDPR HARD PURGE ───────────────────────────────────────────────────────────
 
 @bp.route('/api/patients/<pid>/purge', methods=['DELETE'])
@@ -390,42 +423,40 @@ def purge_patient(pid):
             "error": "Le patient doit d'abord être supprimé (suppression logique) avant purge définitive."
         }), 409
 
-    # Hard-delete all linked data — order respects FK constraints
-    tables = [
-        ("historique",       "patient_id"),
-        ("ordonnances",      "patient_id"),
-        ("documents",        "patient_id"),
-        ("questions",        "patient_id"),
-        ("rdv",              "patient_id"),
-        ("ivt",              "patient_id"),
-        ("suivi_postop",     "patient_id"),
-        ("patient_consents", "patient_id"),
-        ("patient_doctors",  "patient_id"),
-        ("users",            "patient_id"),
-    ]
-    for table, col in tables:
-        try:
-            db.execute(f"DELETE FROM {table} WHERE {col}=?", (pid,))
-        except Exception:
-            pass  # table may not exist in all deployments
-
-    # Delete encrypted image files for this patient
+    # File paths first: once the rows are gone, nothing says which files were theirs.
+    files = [r[0] for col, table in (("image_path", "documents"), ("audio_path", "messages"),
+                                     ("question_audio_path", "questions"), ("reponse_audio_path", "questions"))
+             for r in db.execute(f"SELECT {col} FROM {table} WHERE patient_id=? AND COALESCE({col}, '') != ''", (pid,)).fetchall()]
+    accounts = [r['id'] for r in db.execute("SELECT id FROM users WHERE patient_id=? AND role='patient'", (pid,)).fetchall()]
     try:
-        import glob as _glob
-        doc_rows = db.execute(
-            "SELECT image_path FROM documents WHERE patient_id=?", (pid,)
-        ).fetchall()
-        for row in doc_rows:
-            path = (row['image_path'] or '').strip()
-            if path and os.path.exists(path):
-                os.remove(path)
+        db.execute("DELETE FROM notification_state WHERE notification_id IN (SELECT id FROM notifications WHERE patient_id=?)", (pid,))
+        for table in _PATIENT_TABLES:
+            db.execute(f"DELETE FROM {table} WHERE patient_id=?", (pid,))
+        for uid in accounts:
+            for table in ("notification_state", "password_resets", "totp_backup_codes", "login_attempts"):
+                db.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
+            db.execute("UPDATE audit_log SET detail='', ip_address='', user_agent='' WHERE user_id=?", (uid,))
+            db.execute("DELETE FROM users WHERE id=?", (uid,))
+        # The log keeps who did what and when, no longer about whom.
+        db.execute("UPDATE audit_log SET detail='[données supprimées - RGPD]' WHERE patient_id=?", (pid,))
+        db.execute("DELETE FROM patients WHERE id=?", (pid,))
+        # Keep a minimal erasure record in the audit log (no PII, just IDs and timestamp)
+        log_audit(db, 'GDPR_PURGE', 'patients', pid, u['id'], pid,
+                  f"hard_purge by admin={u['id']}")
+        db.commit()
     except Exception:
-        pass
+        db.rollback()
+        logger.exception("purge_patient failed for %s", pid)
+        return jsonify({"error": "La suppression définitive a échoué. Rien n'a été effacé."}), 500
 
-    db.execute("DELETE FROM patients WHERE id=?", (pid,))
-
-    # Keep a minimal erasure record in the audit log (no PII, just IDs and timestamp)
-    log_audit(db, 'GDPR_PURGE', 'patients', pid, u['id'], pid,
-              f"hard_purge by admin={u['id']}")
-    db.commit()
-    return jsonify({"ok": True, "purged": pid})
+    # After the commit, so that a failed purge never leaves a file without its data.
+    left = 0
+    for path in files:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            left += 1
+            logger.error("purge_patient: file not removed %s: %s", path, e)
+    return jsonify({"ok": True, "purged": pid, "files_left": left})

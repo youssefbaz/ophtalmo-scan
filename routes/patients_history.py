@@ -46,8 +46,8 @@ def add_historique(pid):
             "tension_od,tension_og,acuite_od,acuite_og,"
             "refraction_od_sph,refraction_od_cyl,refraction_od_axe,"
             "refraction_og_sph,refraction_og_cyl,refraction_og_axe,"
-            "segment_ant,notes,medecin) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "segment_ant,notes,medecin,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (hid, pid, entry_date,
              enc.get('motif',''), enc.get('diagnostic',''), enc.get('traitement',''),
              data.get('tension_od',''), data.get('tension_og',''),
@@ -55,7 +55,7 @@ def add_historique(pid):
              data.get('refraction_od_sph',''), data.get('refraction_od_cyl',''), data.get('refraction_od_axe',''),
              data.get('refraction_og_sph',''), data.get('refraction_og_cyl',''), data.get('refraction_og_axe',''),
              enc.get('segment_ant',''), enc.get('notes',''),
-             u['nom'])
+             u['nom'], datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f'))
         )
         log_audit(db, 'INSERT', 'historique', hid, u['id'], pid, data.get('motif', ''))
         db.commit()
@@ -143,6 +143,22 @@ def delete_historique(pid, hid):
     return jsonify({"ok": True})
 
 
+@bp.route('/api/patients/<pid>/historique/<hid>/restore', methods=['POST'])
+def restore_historique(pid, hid):
+    """Undo a deletion: the record was only hidden."""
+    u = current_user()
+    if not u or u['role'] != 'medecin':
+        return jsonify({"error": "Accès refusé"}), 403
+    db = get_db()
+    _assert_owns_patient(db, u, pid)
+    if not db.execute("SELECT id FROM historique WHERE id=? AND patient_id=? AND deleted=1", (hid, pid)).fetchone():
+        return jsonify({"error": "Consultation non trouvée"}), 404
+    db.execute("UPDATE historique SET deleted=0, deleted_at='' WHERE id=? AND patient_id=?", (hid, pid))
+    log_audit(db, 'RESTORE', 'historique', hid, u['id'], pid)
+    db.commit()
+    return jsonify({"ok": True})
+
+
 @bp.route('/api/patients/<pid>/trends', methods=['GET'])
 def get_trends(pid):
     u = current_user()
@@ -154,7 +170,7 @@ def get_trends(pid):
     rows = db.execute(
         "SELECT date, acuite_od, acuite_og, tension_od, tension_og "
         "FROM historique WHERE patient_id=? AND date!='' "
-        "AND (deleted IS NULL OR deleted=0) ORDER BY date ASC",
+        "AND (deleted IS NULL OR deleted=0) ORDER BY date, created_at, id",
         (pid,)
     ).fetchall()
     return jsonify([dict(r) for r in rows])

@@ -12,12 +12,14 @@ def log_audit(db, action: str, table: str = "", record_id: str = "",
               ip_address: str = "", user_agent: str = ""):
     """
     Append-only audit log.
+    detail is stored encrypted (it can hold a name or a reason for visit): read it with decrypt_field.
     action : READ | CREATE | UPDATE | DELETE | LOGIN | LOGOUT | LOGIN_FAIL | 2FA_*
     """
     # Resolve aliases
     _ip = (ip_address or ip or "")[:45]
     _ua = (user_agent or ua or "")[:200]
     try:
+        from security_utils import encrypt_field
         db.execute(
             "INSERT INTO audit_log "
             "(id,action,table_name,record_id,user_id,patient_id,detail,ip_address,user_agent,created_at) "
@@ -25,7 +27,7 @@ def log_audit(db, action: str, table: str = "", record_id: str = "",
             (
                 str(uuid.uuid4())[:12],
                 action, table, record_id,
-                user_id, patient_id, detail[:500],
+                user_id, patient_id, encrypt_field((detail or '')[:500]),
                 _ip, _ua,
                 datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             )

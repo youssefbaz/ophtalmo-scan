@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
 """
-Stress test seed: 5 médecins + 100 patients avec données ophtalmologiques réalistes.
-Usage: python seed_stress.py
+Données de test : 5 médecins et 100 patients fictifs.
+
+    python seed_stress.py                  base de l'application (OPHTALMO_DB_PATH, sinon ./ophtalmo.db)
+    python seed_stress.py --patients 20
+    python seed_stress.py --yes            accepte une base qui contient déjà des patients
+
+Crée le schéma s'il manque, chiffre les données comme l'application, et n'écrit rien
+en cas d'erreur. Refuse PostgreSQL et un serveur en production (SESSION_COOKIE_SECURE=1).
 """
-import sqlite3, json, random, datetime, os
+import argparse, json, os, random, secrets, sqlite3, sys, datetime
 from werkzeug.security import generate_password_hash
 
-DATABASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ophtalmo.db')
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 random.seed(42)
 
 # ─── MÉDECINS ──────────────────────────────────────────────────────────────────
 MEDECINS = [
-    ("U001", "dr.martin",   "medecin123", "Dr. Martin",   "Jean"),
-    ("U005", "dr.dupont",   "medecin123", "Dr. Dupont",   "Sophie"),
-    ("U006", "dr.bernard",  "medecin123", "Dr. Bernard",  "Pierre"),
-    ("U007", "dr.petit",    "medecin123", "Dr. Petit",    "Marie"),
-    ("U008", "dr.moreau",   "medecin123", "Dr. Moreau",   "Luc"),
+    ("U001", "dr.martin",   "Martin",   "Jean"),
+    ("U005", "dr.dupont",   "Dupont",   "Sophie"),
+    ("U006", "dr.bernard",  "Bernard",  "Pierre"),
+    ("U007", "dr.petit",    "Petit",    "Marie"),
+    ("U008", "dr.moreau",   "Moreau",   "Luc"),
 ]
 
 # ─── NOMS FRANÇAIS ─────────────────────────────────────────────────────────────
@@ -167,58 +177,87 @@ def next_patient_id(db):
     return f"P{n:03d}"
 
 # ─── MAIN ──────────────────────────────────────────────────────────────────────
-def main():
-    db = sqlite3.connect(DATABASE)
+def main(argv=None):
+    args = argparse.ArgumentParser(description="Ajoute des données de test fictives.")
+    args.add_argument('--patients', type=int, default=100, help="nombre de patients (100 par défaut)")
+    args.add_argument('--yes', action='store_true', help="continuer même si la base contient déjà des patients")
+    args = args.parse_args(argv)
+
+    if os.environ.get('SESSION_COOKIE_SECURE') == '1':
+        sys.exit("Refusé : SESSION_COOKIE_SECURE=1, ce serveur semble être en production.")
+    if not os.environ.get('FIELD_ENCRYPTION_KEY'):
+        sys.exit("FIELD_ENCRYPTION_KEY manque : définissez-la dans .env, la même que pour l'application.")
+
+    # Importés ici : ils lisent les variables d'environnement au chargement.
+    from flask import Flask
+    from database import connection, init_db
+    from security_utils import encrypt_field, encrypt_patient_fields
+    if connection._USE_PG:
+        sys.exit("Refusé : ce script n'écrit que dans une base SQLite locale.")
+
+    init_db(Flask(__name__))          # crée ou met à jour le schéma, sans toucher aux données
+    path = connection.DB_PATH
+    db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
+    print(f"Base : {path}")
 
-    print(f"Connexion à {DATABASE}")
+    before = db.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
+    if before > 10 and not args.yes:  # une base neuve contient quelques patients de démonstration
+        db.close()
+        sys.exit(f"Cette base contient déjà {before} patients. Relancez avec --yes pour en ajouter.")
+    try:
+        _fill(db, args.patients, encrypt_field, encrypt_patient_fields)
+        db.commit()
+    except Exception:
+        db.rollback()                 # tout ou rien
+        raise
+    finally:
+        db.close()
 
+
+def _fill(db, nb_patients, encrypt_field, encrypt_patient_fields):
     # ── 1. Médecins ──────────────────────────────────────────────────────────
-    existing_users = {r['id'] for r in db.execute("SELECT id FROM users").fetchall()}
-    added_medecins = 0
-    for uid, username, password, nom, prenom in MEDECINS:
-        if uid not in existing_users:
+    password, created, medecin_ids = secrets.token_urlsafe(12) + 'aA1!', [], []
+    for uid, username, nom, prenom in MEDECINS:
+        row = db.execute("SELECT id FROM users WHERE username=? OR id=?", (username, uid)).fetchone()
+        if not row:
+            code = db.execute("SELECT MAX(CAST(SUBSTR(medecin_code,2) AS INTEGER)) FROM users WHERE medecin_code GLOB 'M[0-9]*'").fetchone()[0] or 0
             db.execute(
-                "INSERT INTO users (id,username,password_hash,role,nom,prenom) VALUES (?,?,?,?,?,?)",
-                (uid, username, generate_password_hash(password), "medecin", nom, prenom)
+                "INSERT INTO users (id,username,password_hash,role,nom,prenom,status,medecin_code) VALUES (?,?,?,?,?,?,?,?)",
+                (uid, username, generate_password_hash(password), "medecin", nom, prenom, "active", f"M{code + 1:03d}")
             )
-            added_medecins += 1
-    db.commit()
-    print(f"  ✓ {added_medecins} nouveau(x) médecin(s) ajouté(s)")
-
-    medecin_ids = [m[0] for m in MEDECINS]
+            created.append(username)
+        medecin_ids.append(row['id'] if row else uid)
+    print(f"  {len(created)} médecins ajoutés")
 
     # ── 2. Patients ──────────────────────────────────────────────────────────
-    nb_patients = 100
     patient_ids = []
-    for i in range(nb_patients):
-        sexe     = random.choice(["M", "F"])
-        prenom   = random.choice(PRENOMS_M if sexe == "M" else PRENOMS_F)
-        nom      = random.choice(NOMS)
-        ddn      = rnd_date(1940, 1990)
-        tel      = rnd_tel()
-        email    = f"{prenom.lower()}.{nom.lower()}{random.randint(1,99)}@email.fr"
-        ants     = random.choice(ANTECEDENTS_POOL)
-        allergies = random.choice(ALLERGIES_POOL)
+    for _ in range(nb_patients):
+        sexe       = random.choice(["M", "F"])
+        prenom     = random.choice(PRENOMS_M if sexe == "M" else PRENOMS_F)
+        nom        = random.choice(NOMS)
+        ddn        = rnd_date(1940, 1990)
+        pii        = encrypt_patient_fields({
+            "nom": nom, "prenom": prenom, "ddn": ddn, "telephone": rnd_tel(),
+            "email": f"{prenom.lower()}.{nom.lower()}{random.randint(1,99)}@example.com",
+        })
         medecin_id = random.choice(medecin_ids)
-
-        pid = next_patient_id(db)
+        pid        = next_patient_id(db)
         db.execute(
-            "INSERT INTO patients (id,nom,prenom,ddn,sexe,telephone,email,antecedents,allergies,medecin_id) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (pid, nom, prenom, ddn, sexe, tel, email,
-             json.dumps(ants), json.dumps(allergies), medecin_id)
+            "INSERT INTO patients (id,nom,prenom,ddn,sexe,telephone,email,antecedents,allergies,medecin_id,birth_year) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (pid, pii["nom"], pii["prenom"], pii["ddn"], sexe, pii["telephone"], pii["email"],
+             json.dumps(random.choice(ANTECEDENTS_POOL)), json.dumps(random.choice(ALLERGIES_POOL)), medecin_id, int(ddn[:4]))
         )
         patient_ids.append((pid, medecin_id))
-
-    db.commit()
-    print(f"  ✓ {nb_patients} patients ajoutés")
+    print(f"  {nb_patients} patients ajoutés")
+    names = dict(zip(medecin_ids, (m[2] for m in MEDECINS)))
 
     # ── 3. Historique (1-4 consultations par patient) ─────────────────────────
     nb_hist = 0
     for pid, medecin_id in patient_ids:
-        nom_medecin = next(m[3] for m in MEDECINS if m[0] == medecin_id)
+        nom_medecin = names[medecin_id]
         n_consults = random.randint(1, 4)
         dates = sorted([rnd_past_date(900) for _ in range(n_consults)])
         for date in dates:
@@ -233,9 +272,9 @@ def main():
                 "segment_ant,notes,medecin) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (hid, pid, date,
-                 random.choice(MOTIFS_POOL),
-                 random.choice(DIAGNOSTICS_POOL),
-                 random.choice(TRAITEMENTS_POOL),
+                 encrypt_field(random.choice(MOTIFS_POOL)),
+                 encrypt_field(random.choice(DIAGNOSTICS_POOL)),
+                 encrypt_field(random.choice(TRAITEMENTS_POOL)),
                  rnd_iop(), rnd_iop(),
                  rnd_av(), rnd_av(),
                  rnd_sph() if has_refraction else "",
@@ -244,14 +283,13 @@ def main():
                  rnd_sph() if has_refraction else "",
                  rnd_cyl() if has_refraction else "",
                  rnd_axe() if has_refraction else "",
-                 random.choice(SEGMENTS_ANT) if random.random() < 0.5 else "",
+                 encrypt_field(random.choice(SEGMENTS_ANT)) if random.random() < 0.5 else "",
                  "",
                  nom_medecin)
             )
             nb_hist += 1
 
-    db.commit()
-    print(f"  ✓ {nb_hist} consultations ajoutées")
+    print(f"  {nb_hist} consultations ajoutées")
 
     # ── 4. RDV (0-3 par patient) ──────────────────────────────────────────────
     nb_rdv = 0
@@ -261,7 +299,7 @@ def main():
     heures  = ["08:30","09:00","09:30","10:00","10:30","11:00","11:30","14:00","14:30","15:00","15:30","16:00","16:30"]
 
     for pid, medecin_id in patient_ids:
-        nom_medecin = next(m[3] for m in MEDECINS if m[0] == medecin_id)
+        nom_medecin = names[medecin_id]
         n_rdv = random.randint(0, 3)
         for _ in range(n_rdv):
             rid = "RDV" + hex(random.randint(0, 0xFFFFFF))[2:].upper().zfill(6)
@@ -271,26 +309,22 @@ def main():
             statut = "en_attente" if urgent else random.choice(statuts)
             db.execute(
                 "INSERT OR IGNORE INTO rdv "
-                "(id,patient_id,date,heure,type,statut,medecin,notes,urgent,demande_par) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "(id,patient_id,date,heure,type,statut,medecin,medecin_id,notes,urgent,demande_par) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (rid, pid, date, random.choice(heures),
-                 random.choice(rdv_types), statut, nom_medecin,
+                 random.choice(rdv_types), statut, nom_medecin, medecin_id,
                  "", urgent, "medecin")
             )
             nb_rdv += 1
 
-    db.commit()
-    print(f"  ✓ {nb_rdv} rendez-vous ajoutés")
+    print(f"  {nb_rdv} rendez-vous ajoutés")
 
-    # ── Stats ─────────────────────────────────────────────────────────────────
-    print("\n── Répartition des patients par médecin ──")
-    for uid, username, _, nom, _ in MEDECINS:
-        n = db.execute("SELECT COUNT(*) FROM patients WHERE medecin_id=?", (uid,)).fetchone()[0]
-        print(f"  {nom:20s} ({username}): {n} patients")
-
-    total = db.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
-    print(f"\n  Total: {total} patients | Mot de passe médecins: medecin123")
-    db.close()
+    print("\nPatients par médecin")
+    for mid in medecin_ids:
+        n = db.execute("SELECT COUNT(*) FROM patients WHERE medecin_id=?", (mid,)).fetchone()[0]
+        print(f"  {names[mid]:12s} {n}")
+    if created:
+        print(f"\nMot de passe des médecins ajoutés ({', '.join(created)}) : {password}")
 
 
 if __name__ == "__main__":

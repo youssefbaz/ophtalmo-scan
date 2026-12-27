@@ -37,6 +37,7 @@ def _create_tables(db):
         totp_enabled          INTEGER DEFAULT 0,
         locked_until          TEXT DEFAULT '',
         force_password_change INTEGER DEFAULT 0,
+        theme                 TEXT DEFAULT 'clinical',
         created_at            TEXT DEFAULT (datetime('now'))
     );
 
@@ -95,6 +96,7 @@ def _create_tables(db):
         segment_ant         TEXT DEFAULT '',
         notes               TEXT DEFAULT '',
         medecin             TEXT DEFAULT '',
+        created_at          TEXT DEFAULT '',
         deleted             INTEGER DEFAULT 0,
         deleted_at          TEXT DEFAULT ''
     );
@@ -141,6 +143,9 @@ def _create_tables(db):
         analyse_ia       TEXT DEFAULT '',
         analysis_status  TEXT DEFAULT '',
         source           TEXT DEFAULT 'document',
+        medecin_id       TEXT DEFAULT '',
+        oeil             TEXT DEFAULT '',
+        mime             TEXT DEFAULT '',
         deleted          INTEGER DEFAULT 0,
         deleted_at       TEXT DEFAULT ''
     );
@@ -258,8 +263,27 @@ def _create_tables(db):
     db.commit()
 
 
+def _add_column(db, table, col, typedef):
+    """Add a column if it is missing. Each one is committed on its own: on PostgreSQL
+    a failed statement would otherwise abort the whole transaction."""
+    try:
+        if _USE_PG:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {typedef}")
+        elif col not in {r[1] for r in db.execute(f"PRAGMA table_info({table})")}:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typedef}")
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error("Column %s.%s could not be added: %s", table, col, e)
+
+
 def _migrate(db):
     """Idempotent migrations — add columns/tables added after initial deploy."""
+    _add_column(db, "users", "theme", "TEXT DEFAULT 'clinical'")
+    # oeil: 'OD', 'OG', 'ODG' (both eyes on one picture) or '' (not specified)
+    _add_column(db, "documents", "oeil", "TEXT DEFAULT ''")
+    _add_column(db, "documents", "mime", "TEXT DEFAULT ''")
+
     # Security columns on users
     new_user_cols = [
         ("totp_secret",           "TEXT DEFAULT ''"),
@@ -271,19 +295,23 @@ def _migrate(db):
         ("medecin_code",          "TEXT DEFAULT ''"),
         ("email",                 "TEXT DEFAULT ''"),
         ("force_password_change", "INTEGER DEFAULT 0"),
+        # Raised when the password changes: sessions opened before are refused (database/session.py).
+        ("session_version",       "INTEGER DEFAULT 0"),
     ]
     for col, typedef in new_user_cols:
-        try:
-            db.execute(f"ALTER TABLE users ADD COLUMN {col} {typedef}")
-        except Exception:
-            pass
+        _add_column(db, "users", col, typedef)
 
     # New audit_log columns
     for col, typedef in [("ip_address","TEXT DEFAULT ''"), ("user_agent","TEXT DEFAULT ''")]:
-        try:
-            db.execute(f"ALTER TABLE audit_log ADD COLUMN {col} {typedef}")
-        except Exception:
-            pass
+        _add_column(db, "audit_log", col, typedef)
+
+    # Sessions closed with « Se déconnecter »: a copied cookie must not work any more.
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS closed_sessions (sid TEXT PRIMARY KEY, closed_at TEXT NOT NULL)")
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error("closed_sessions table could not be created: %s", e)
 
     # login_attempts table
     try:
@@ -321,28 +349,16 @@ def _migrate(db):
         pass
 
     # suivi_postop rdv_id
-    try:
-        db.execute("ALTER TABLE suivi_postop ADD COLUMN rdv_id TEXT DEFAULT ''")
-    except Exception:
-        pass
+    _add_column(db, "suivi_postop", "rdv_id", "TEXT DEFAULT ''")
 
     # rdv medecin_id (so a patient can book with any doctor, not just their assigned one)
-    try:
-        db.execute("ALTER TABLE rdv ADD COLUMN medecin_id TEXT DEFAULT ''")
-    except Exception:
-        pass
+    _add_column(db, "rdv", "medecin_id", "TEXT DEFAULT ''")
 
     # notifications medecin_id (route notification to a specific doctor)
-    try:
-        db.execute("ALTER TABLE notifications ADD COLUMN medecin_id TEXT DEFAULT ''")
-    except Exception:
-        pass
+    _add_column(db, "notifications", "medecin_id", "TEXT DEFAULT ''")
 
     # documents medecin_id (which doctor this upload is directed to)
-    try:
-        db.execute("ALTER TABLE documents ADD COLUMN medecin_id TEXT DEFAULT ''")
-    except Exception:
-        pass
+    _add_column(db, "documents", "medecin_id", "TEXT DEFAULT ''")
 
     # patient_doctors: many-to-many link so a patient can appear in multiple doctors' lists
     try:
@@ -359,13 +375,7 @@ def _migrate(db):
         pass
 
     # image_path column: stores path to encrypted image file (replaces image_b64 for new uploads)
-    try:
-        cols = [r[1] for r in db.execute("PRAGMA table_info(documents)")]
-        if 'image_path' not in cols:
-            db.execute("ALTER TABLE documents ADD COLUMN image_path TEXT DEFAULT ''")
-            logger.info("Migrated documents table: added image_path column")
-    except Exception as e:
-        logger.error("Failed to add image_path column to documents: %s", e)
+    _add_column(db, "documents", "image_path", "TEXT DEFAULT ''")
 
     # Soft-delete columns on various tables
     soft_delete = [
@@ -382,16 +392,7 @@ def _migrate(db):
         ("documents","analysis_status"),
     ]
     for table, col in soft_delete:
-        try:
-            if col == "analysis_status":
-                typedef = "TEXT DEFAULT ''"
-            elif col.endswith("_at"):
-                typedef = "TEXT DEFAULT ''"
-            else:
-                typedef = "INTEGER DEFAULT 0"
-            db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typedef}")
-        except Exception:
-            pass
+        _add_column(db, table, col, "TEXT DEFAULT ''" if col == "analysis_status" or col.endswith("_at") else "INTEGER DEFAULT 0")
 
     # TOTP backup codes table
     try:
@@ -412,21 +413,12 @@ def _migrate(db):
         ("refraction_og_cyl","TEXT DEFAULT ''"),("refraction_og_axe","TEXT DEFAULT ''"),
         ("segment_ant","TEXT DEFAULT ''"),
     ]:
-        try:
-            db.execute(f"ALTER TABLE historique ADD COLUMN {col} {typedef}")
-        except Exception:
-            pass
+        _add_column(db, "historique", col, typedef)
 
-    try:
-        db.execute("ALTER TABLE patients ADD COLUMN medecin_id TEXT DEFAULT ''")
-    except Exception:
-        pass
+    _add_column(db, "patients", "medecin_id", "TEXT DEFAULT ''")
 
     # birth_year: plaintext integer derived from ddn — avoids decrypting on every stats query
-    try:
-        db.execute("ALTER TABLE patients ADD COLUMN birth_year INTEGER DEFAULT 0")
-    except Exception:
-        pass
+    _add_column(db, "patients", "birth_year", "INTEGER DEFAULT 0")
     # Backfill birth_year for existing rows where it is not yet set
     try:
         from security_utils import decrypt_field as _df
@@ -499,10 +491,7 @@ def _migrate(db):
         ("reponse_audio_path",      "TEXT DEFAULT ''"),
         ("reponse_audio_duration",  "INTEGER DEFAULT 0"),
     ]:
-        try:
-            db.execute(f"ALTER TABLE questions ADD COLUMN {col} {typedef}")
-        except Exception:
-            pass
+        _add_column(db, "questions", col, typedef)
 
     # conversations table — groups messages between a patient and a doctor into threads
     try:
@@ -530,10 +519,7 @@ def _migrate(db):
         ("audio_path",         "TEXT DEFAULT ''"),
         ("audio_duration_sec", "INTEGER DEFAULT 0"),
     ]:
-        try:
-            db.execute(f"ALTER TABLE messages ADD COLUMN {col} {typedef}")
-        except Exception:
-            pass
+        _add_column(db, "messages", col, typedef)
     try:
         db.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, date)")
     except Exception:
@@ -564,6 +550,26 @@ def _migrate(db):
             logger.info("Backfilled %d legacy message group(s) into conversations", len(orphan_rows))
     except Exception as _be:
         logger.warning("Conversation backfill skipped: %s", _be)
+
+    # ── Salle d'attente (routes/rdv.py) : heures réelles HH:MM, vides tant que l'étape n'est pas faite ──
+    for col in ("arrive_at", "debut_at", "fin_at"):
+        _add_column(db, "rdv", col, "TEXT DEFAULT ''")
+    # ── fin salle d'attente ──
+
+    _create_notification_state(db)
+
+    # Entry order of consultations: tells apart two visits of the same day.
+    # Older rows: their audit entry on PostgreSQL, the row number on SQLite ('0…' sorts before any date).
+    _add_column(db, "historique", "created_at", "TEXT DEFAULT ''")
+    db.execute(
+        "UPDATE historique SET created_at=" + (
+            "COALESCE((SELECT MIN(a.created_at) FROM audit_log a WHERE a.table_name='historique' "
+            "AND a.record_id=historique.id AND a.action='INSERT'), '')" if _USE_PG else "printf('0%018d', rowid)"
+        ) + " WHERE created_at IS NULL OR created_at=''")
+
+    # Consents recorded before they had an id (SQLite accepts an empty text key)
+    if not _USE_PG:
+        db.execute("UPDATE patient_consents SET id='CNS' || upper(hex(randomblob(6))) WHERE id IS NULL")
 
     # Medecin codes
     medecins_without_code = db.execute(
@@ -599,8 +605,64 @@ def _migrate(db):
 
     # Encrypt any pre-existing plaintext clinical records (idempotent)
     _migrate_encrypt_clinical(db)
+    _migrate_encrypt_names(db)
 
     db.commit()
+
+
+def _create_notification_state(db):
+    """Read / cleared state per user. On first creation, what was already read
+    (one flag shared by everyone until then) stays read for each recipient."""
+    try:
+        db.execute("SELECT 1 FROM notification_state LIMIT 1").fetchone()
+        return
+    except Exception:
+        db.rollback()
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS notification_state (
+            notification_id TEXT NOT NULL, user_id TEXT NOT NULL,
+            lu INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0,
+            PRIMARY KEY (notification_id, user_id)
+        )""")
+    db.execute("""
+        INSERT INTO notification_state (notification_id, user_id, lu, hidden)
+        SELECT n.id, u.id, 1, 0 FROM notifications n JOIN users u
+          ON (u.role = 'patient' AND u.patient_id = n.patient_id)
+          OR (u.role = 'medecin' AND (u.id = n.medecin_id
+              OR EXISTS (SELECT 1 FROM patients p WHERE p.id = n.patient_id AND p.medecin_id = u.id)
+              OR (COALESCE(n.patient_id, '') = '' AND COALESCE(n.medecin_id, '') = '')))
+        WHERE n.lu = 1""")
+    db.commit()
+
+
+def _migrate_encrypt_names(db):
+    """Encrypt what still names a patient in clear: identity, patient accounts, notification
+    texts, audit details. Rows already encrypted are left alone, so it can run at every start.
+    An error stops the start: better than an application that believes the data is protected."""
+    from security_utils import encrypt_field, _is_encrypted
+    for table, where, fields in (
+        ("patients", "1=1", ("nom", "prenom", "ddn", "telephone", "email")),
+        ("users", "role='patient'", ("nom", "prenom")),
+        ("notifications", "1=1", ("message",)),
+        ("audit_log", "1=1", ("detail",)),
+    ):
+        for f in fields:
+            last, done = '', 0
+            while True:   # by batches: the audit log can be long
+                rows = db.execute(
+                    f"SELECT id, {f} AS v FROM {table} WHERE {where} AND id > ? AND COALESCE({f}, '') != '' "
+                    f"AND {f} NOT LIKE ? AND {f} != ? ORDER BY id LIMIT 1000",
+                    (last, 'gAAAAA%', '[données supprimées - RGPD]')).fetchall()
+                if not rows:
+                    break
+                last = rows[-1]['id']
+                for r in rows:
+                    if not _is_encrypted(r['v']):
+                        db.execute(f"UPDATE {table} SET {f}=? WHERE id=?", (encrypt_field(str(r['v'])), r['id']))
+                        done += 1
+                db.commit()
+            if done:
+                logger.info("Encrypted %d value(s) of %s.%s", done, table, f)
 
 
 def _migrate_encrypt_clinical(db):

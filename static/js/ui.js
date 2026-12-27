@@ -1,707 +1,573 @@
-// ─── TOAST / SNACKBAR ─────────────────────────────────────────────────────────
+// ─── UTILITAIRES ──────────────────────────────────────────────────────────────
+/** parseDate(v) : 'AAAA-MM-JJ' est un jour, lu à l'heure locale. new Date() le lirait en UTC, la veille aux Antilles. */
+function parseDate(v) { return typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) ? new Date(`${v}T00:00`) : new Date(String(v ?? '').replace(' ', 'T')); }
+function fmtDate(d) { const x = d instanceof Date ? d : parseDate(d); return !d || isNaN(x) ? '' : x.toLocaleDateString('fr-FR'); }
+function fmtDateLong(d) { return (d instanceof Date ? d : parseDate(d)).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' }); }
+/** Date locale AAAA-MM-JJ (toISOString donne la veille entre minuit et 2 h). */
+function todayISO(d = new Date()) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+/** escH(v) : pour du texte HTML. Les retours à la ligne deviennent <br>. */
+function escH(v) { return escA(v).replace(/\n/g, '<br>'); }
+/** escA(v) : pour un attribut value="…" ou l'intérieur d'un <textarea>. */
+function escA(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+/** Retire les emoji de textes venus du serveur (anciennes notifications). */
+function stripEmoji(s) { return String(s ?? '').replace(/[\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\uFE0F\u200D]/gu, '').replace(/^[\s:·–—-]+/, '').replace(/ {2,}/g, ' ').trim(); }
+// Anciens appels qui passent du texte déjà échappé à un champ texte.
+function _plain(s) { return stripEmoji(s).replace(/<br>/g, '\n').replace(/&(amp|lt|gt|quot|#39);/g, (_, e) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" }[e])); }
+/** Squelette de chargement : skeletonHTML(lignes). */
+function skeletonHTML(rows = 5) { return `<div class="skeleton" role="status" aria-label="Chargement">${'<span></span>'.repeat(rows + 1)}</div>`; }
+
+// ─── API ──────────────────────────────────────────────────────────────────────
+let _frameRefresh = null;
+const _PASSIVE = /^\/api\/(stream\/notifications|notifications|rdv|admin\/stats)$/;   // comme app.py
 /**
- * showToast(message, type='info', duration=3500)
- * type: 'success' | 'error' | 'warning' | 'info'
+ * api(url, method='GET', body, { background }) → données, ou { error }. Ne lève jamais d'exception.
+ * background : la page le demande d'elle-même (minuterie), la session n'est pas prolongée.
+ * Session finie : la connexion s'affiche, et la réponse est { error, expired: true }, jamais une liste vide.
  */
-function showToast(message, type='info', duration=3500) {
-  const icons = { success:'✅', error:'❌', warning:'⚠️', info:'ℹ️' };
-  const container = document.getElementById('toastContainer');
-  if (!container) return;
-  const t = document.createElement('div');
-  t.className = `toast toast-${type}`;
-  t.innerHTML = `
-    <span class="toast-icon">${icons[type] || 'ℹ️'}</span>
-    <span class="toast-msg">${message}</span>
-    <button class="toast-close" onclick="this.closest('.toast').remove()">×</button>`;
-  container.appendChild(t);
-  if (duration > 0) {
-    setTimeout(() => {
-      t.classList.add('out');
-      setTimeout(() => t.remove(), 280);
-    }, duration);
-  }
-}
-
-// ─── PATIENTS SIDEBAR ─────────────────────────────────────────────────────────
-let _showAllPatients = false;
-
-function setSidebarFilter(showAll) {
-  _showAllPatients = showAll;
-  const btnMes  = document.getElementById('btnMesPatients');
-  const btnTous = document.getElementById('btnTousPatients');
-  if (btnMes)  btnMes.className  = showAll ? 'btn btn-sm btn-ghost'   : 'btn btn-sm btn-primary';
-  if (btnTous) btnTous.className = showAll ? 'btn btn-sm btn-primary' : 'btn btn-sm btn-ghost';
-  loadPatientsSidebar();
-}
-
-async function loadPatientsSidebar(q='') {
-  let url = '/api/patients';
-  const params = [];
-  if (q) params.push(`q=${encodeURIComponent(q)}`);
-  if (_showAllPatients) params.push('all=1');
-  if (params.length) url += '?' + params.join('&');
-  const patients = await api(url);
-  const list = Array.isArray(patients) ? patients : [];
-
-  // Populate quick-select dropdown
-  const sel = document.getElementById('patientQuickSelect');
-  if (sel) {
-    sel.innerHTML = '<option value="">⚡ Accès rapide…</option>' +
-      list.map(p => `<option value="${p.id}">${p.prenom} ${p.nom} (${p.id})</option>`).join('');
-  }
-
-  window._sidebarPatients = list;
-  if (!window._selPats) window._selPats = [];
-
-  const el = document.getElementById('patientListSidebar');
-  if (!el) return;
-
-  const selIds = new Set((window._selPats || []).map(p => p.id));
-  el.innerHTML = list.map(p => {
-    const dr = (_showAllPatients && p.medecin_id)
-      ? MEDECINS.find(m => m.id === p.medecin_id) : null;
-    const isChecked = selIds.has(p.id) ? 'checked' : '';
-    const lastConsultBadge = _lastConsultBadge(p.last_consult);
-    return `
-      <div class="patient-mini ${currentPatientId===p.id?'active':''}" style="display:flex;align-items:center;gap:6px;padding-left:6px">
-        <input type="checkbox" class="pat-check" id="patCheck_${p.id}" ${isChecked}
-               style="width:14px;height:14px;accent-color:var(--teal);flex-shrink:0;cursor:pointer"
-               onclick="event.stopPropagation();togglePatientSelection('${p.id}','${escJ(p.prenom+' '+p.nom)}')">
-        <div style="flex:1;min-width:0" onclick="loadPatient('${p.id}')">
-          <div class="pm-name">${p.prenom} ${p.nom}${p.linked?` <span style="font-size:9px;background:rgba(14,165,160,0.15);color:var(--teal2);padding:1px 5px;border-radius:6px;vertical-align:middle">RDV</span>`:''}</div>
-          <div class="pm-id">${p.id}${dr?` · <span style="color:var(--teal2);font-size:10px">${dr.nom}</span>`:''}${lastConsultBadge}</div>
-        </div>
-        ${(p.nb_rdv_urgent||0)>0?`<span class="pm-badge">🚨 ${p.nb_rdv_urgent}</span>`:''}
-      </div>`;
-  }).join('') || '<div style="color:var(--text3);font-size:12px;padding:16px;text-align:center">Aucun patient</div>';
-}
-
-function _lastConsultBadge(isoDate) {
-  if (!isoDate) return '';
-  const d = new Date(isoDate);
-  if (isNaN(d)) return '';
-  const days = Math.floor((Date.now() - d.getTime()) / 86400000);
-  let txt, color;
-  if (days <= 0)         { txt = "aujourd'hui"; color = 'var(--teal2)'; }
-  else if (days === 1)   { txt = 'hier';        color = 'var(--teal2)'; }
-  else if (days < 30)    { txt = `il y a ${days}j`; color = 'var(--teal2)'; }
-  else if (days < 180)   { txt = `il y a ${Math.round(days/30)} mois`; color = 'var(--text3)'; }
-  else                   { txt = `il y a ${Math.round(days/365)} an${days>=730?'s':''}`; color = 'var(--amber,#f59e0b)'; }
-  return ` · <span style="color:${color};font-size:10px" title="Dernière consultation : ${isoDate}">${txt}</span>`;
-}
-
-function togglePatientSelection(pid, label) {
-  if (!window._selPats) window._selPats = [];
-  const idx = window._selPats.findIndex(p => p.id === pid);
-  const cb = document.getElementById(`patCheck_${pid}`);
-  if (cb?.checked) {
-    if (idx === -1) window._selPats.push({ id: pid, label });
-  } else {
-    if (idx !== -1) window._selPats.splice(idx, 1);
-  }
-  _updatePatientActionBar();
-}
-
-function _updatePatientActionBar() {
-  const count = (window._selPats || []).length;
-  const bar = document.getElementById('patientActionBar');
-  const lbl = document.getElementById('patActionLabel');
-  const singles = document.querySelectorAll('.pat-action-single');
-  if (bar) bar.style.display = count > 0 ? '' : 'none';
-  if (lbl) lbl.textContent = `✔ ${count} sélectionné(s)`;
-  singles.forEach(b => b.style.display = count === 1 ? '' : 'none');
-  // Update select-all button label
-  const btnSA = document.getElementById('btnSelectAll');
-  if (btnSA) {
-    const total = (window._sidebarPatients || []).length;
-    btnSA.textContent = (count > 0 && count === total) ? '☑ Tout désélectionner' : '☐ Tout sélectionner';
-  }
-}
-
-function toggleSelectAllPatients() {
-  const list = window._sidebarPatients || [];
-  const count = (window._selPats || []).length;
-  const allSelected = count === list.length && list.length > 0;
-  if (allSelected) {
-    window._selPats = [];
-    document.querySelectorAll('.pat-check').forEach(c => c.checked = false);
-  } else {
-    window._selPats = list.map(p => ({ id: p.id, label: p.prenom + ' ' + p.nom }));
-    document.querySelectorAll('.pat-check').forEach(c => c.checked = true);
-  }
-  _updatePatientActionBar();
-}
-
-async function deleteSelectedPatients() {
-  const sel = window._selPats || [];
-  if (!sel.length) return;
-  const names = sel.map(p => p.label).join(', ');
-  if (!confirm(`Supprimer ${sel.length} patient(s) ?\n${names}`)) return;
-  let errors = 0;
-  const deletedIds = new Set();
-  for (const p of sel) {
-    const res = await api(`/api/patients/${p.id}`, 'DELETE');
-    if (res && res.ok) {
-      deletedIds.add(p.id);
-    } else {
-      errors++;
+async function api(url, method = 'GET', body = null, { background = false } = {}) {
+  const opts = { method, headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, credentials: 'include' };
+  if (background) opts.headers['X-Background'] = '1';
+  if (body) opts.body = JSON.stringify(body);
+  try {
+    const r = await fetch(url, opts);
+    if (r.status === 429) return { error: 'Trop de tentatives. Réessayez dans une minute.' };
+    // 401, mais aussi 403 : beaucoup de routes répondent « Accès refusé » quand personne n'est connecté.
+    if ((r.status === 401 || r.status === 403) && USER && !/^\/(login|logout|me)$/.test(url) && !await checkSession()) {
+      return { error: 'Votre session a expiré. Reconnectez-vous.', expired: true };
     }
-  }
-  window._selPats = [];
-  _updatePatientActionBar();
-  // Clear main content if the currently viewed patient was deleted
-  if (deletedIds.has(currentPatientId)) {
-    currentPatientId = null;
-    const mc = document.getElementById('main-content');
-    if (mc) mc.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--text3)">Sélectionnez un patient</div>';
-  }
-  await loadPatientsSidebar();
-  if (errors > 0) {
-    showToast(`${errors} patient(s) n'ont pas pu être supprimés`, 'error');
-  } else if (deletedIds.size > 0) {
-    showToast(`${deletedIds.size} patient(s) supprimé(s)`, 'success');
-  }
+    const data = await r.json();
+    if (!background && r.ok && USER && !(method === 'GET' && _PASSIVE.test(url))) _extended();
+    // Après une écriture, le menu (compteurs, patients du jour) se met à jour seul.
+    if (method !== 'GET' && r.ok && USER && /\/api\/(rdv|patients|questions|admin)/.test(url)) {
+      clearTimeout(_frameRefresh);
+      _frameRefresh = setTimeout(() => { refreshFrame(); if (!/\/rdv/.test(url)) loadPatientsSidebar(undefined, { background: true }); }, 400);
+    }
+    return data;
+  } catch (e) { return { error: 'Connexion impossible. Vérifiez votre réseau, puis réessayez.' }; }
 }
 
-async function _sidebarEditPatient() {
-  const p = (window._selPats || [])[0];
-  if (!p) return;
-  await loadPatient(p.id);
-  openEditPatient(p.id);
+const _once = new Set();
+/**
+ * once(key, fn) : exécute fn une seule fois même sur un double clic. Tant que fn tourne, et 0,8 s après,
+ * un deuxième appel avec la même clé ne fait rien et renvoie undefined. fn renvoie false si rien n'est parti
+ * (champ manquant, erreur) : on peut alors recommencer tout de suite.
+ */
+async function once(key, fn) {
+  if (_once.has(key)) return undefined;
+  _once.add(key);
+  let res = false;
+  try { return res = await fn(); } finally { if (res === false) _once.delete(key); else setTimeout(() => _once.delete(key), 800); }
 }
 
-function searchPatients(q) { clearTimeout(window._st); window._st=setTimeout(()=>loadPatientsSidebar(q),200); }
+/** loadLib('xlsx' | 'pdfjs') → Promise : charge une bibliothèque lourde au moment où elle sert. */
+const _LIBS = {
+  xlsx: ['/static/vendor/xlsx/xlsx.full.min.js', () => typeof XLSX !== 'undefined'],
+  pdfjs: ['/static/vendor/pdfjs/pdf.min.js', () => typeof pdfjsLib !== 'undefined', () => { pdfjsLib.GlobalWorkerOptions.workerSrc = '/static/vendor/pdfjs/pdf.worker.min.js'; }],
+};
+const _libLoads = {};
+function loadLib(name) {
+  const [src, ready, init] = _LIBS[name];
+  if (ready()) return Promise.resolve();
+  return _libLoads[name] || (_libLoads[name] = new Promise((ok, ko) => {
+    const el = document.createElement('script');
+    el.src = src;
+    el.onload = () => { init?.(); ok(); };
+    el.onerror = () => { delete _libLoads[name]; el.remove(); ko(new Error('Le lecteur de fichiers n\'a pas pu être chargé')); };
+    document.head.appendChild(el);
+  }));
+}
 
-async function loadPatient(pid) {
-  currentPatientId = pid;
-  const p = await api(`/api/patients/${pid}`);
-  if (p.error || !p.id) {
-    alert(p.error || 'Patient introuvable');
-    return;
+// ─── TOASTS ───────────────────────────────────────────────────────────────────
+/**
+ * toast(message, type='success', { duration, action: { label, onClick } })
+ * type : 'success' | 'error' | 'warning' | 'info'. Texte brut, jamais de HTML.
+ * Une erreur reste 8 s, le reste 4 s. Renvoie une fonction qui ferme le toast.
+ */
+function toast(message, type = 'success', { duration, action } = {}) {
+  const box = document.getElementById('toastContainer');
+  if (!box || sessionLocked()) return () => {};   // la connexion dit déjà ce qui se passe
+  const el = document.createElement('div');
+  el.className = `toast toast-${type}`;
+  if (type === 'error') el.setAttribute('role', 'alert');
+  el.innerHTML = `${icon({ success: 'check', error: 'alert', warning: 'alert' }[type] || 'info')}<span class="toast-msg"></span>
+    ${action ? '<button type="button" class="toast-action"></button>' : ''}
+    <button type="button" class="toast-close" aria-label="Fermer">${icon('x', 14)}</button>`;
+  el.querySelector('.toast-msg').textContent = _plain(message);
+  let timer = null;
+  const close = () => { clearTimeout(timer); if (!el.isConnected) return; el.classList.add('out'); setTimeout(() => el.remove(), 180); };
+  const arm = () => { const ms = duration ?? (type === 'error' ? 8000 : 4000); if (ms > 0) timer = setTimeout(close, ms); };
+  el.querySelector('.toast-close').onclick = close;
+  if (action) {
+    const b = el.querySelector('.toast-action');
+    b.textContent = action.label;
+    b.onclick = async () => { b.disabled = true; try { await action.onClick(); } catch (e) { console.error(e); } close(); };
   }
-  showView('patient-profile', `${p.prenom} ${p.nom}`);
-  loadPatientsSidebar();
+  el.onmouseenter = el.onfocusin = () => clearTimeout(timer);
+  el.onmouseleave = arm;
+  while (box.children.length >= 3) box.firstElementChild.remove();
+  box.appendChild(el);
+  arm();
+  return close;
+}
+/** Ancien nom, même usage : showToast(message, type='info', duration). */
+function showToast(message, type = 'info', duration) { return toast(message, type, { duration }); }
+/** showUndoToast(message, onUndo) : suppression réversible, bouton « Annuler » pendant 8 s. */
+function showUndoToast(message, onUndo, duration = 8000) { return toast(message, 'success', { duration, action: { label: 'Annuler', onClick: onUndo } }); }
+
+// ─── DIALOGUES ────────────────────────────────────────────────────────────────
+// Le focus entre dans le dialogue, y reste, puis revient au bouton d'origine.
+// Échap et clic à côté ferment ; si l'utilisateur a saisi quelque chose, on demande avant.
+const _dlgStack = [];   // [{ el, opener }]
+
+function _openOverlay(el, focusEl) {
+  if (!_dlgStack.some(d => d.el === el)) _dlgStack.push({ el, opener: document.activeElement });
+  delete el.dataset.dirty;
+  el.classList.add('open');
+  const box = el.querySelector('.modal');
+  const touch = matchMedia('(pointer: coarse)').matches;   // évite d'ouvrir le clavier du téléphone
+  const first = focusEl || el.querySelector('[autofocus]') || (!touch && [...box.querySelectorAll('input,select,textarea')].find(x => !x.disabled && x.type !== 'hidden' && x.type !== 'file' && x.offsetParent)) || box;
+  first.focus({ preventScroll: true });
+}
+function _closeOverlay(el) {
+  if (!el) return;
+  el.classList.remove('open');
+  delete el.dataset.dirty;
+  const i = _dlgStack.findIndex(d => d.el === el);
+  if (i === -1) return;
+  const [{ opener }] = _dlgStack.splice(i, 1);
+  if (opener?.isConnected && opener.focus) opener.focus({ preventScroll: true });
+}
+const _topOverlay = () => sessionLocked() ? undefined : _dlgStack[_dlgStack.length - 1]?.el;
+
+/** openModal(id) / closeModal(id) : dialogues écrits dans index.html. closeModal() seul ferme showModal. */
+function openModal(id) { _openOverlay(document.getElementById(id)); }
+function closeModal(id) { _closeOverlay(document.getElementById(id || 'modalDynamic')); }
+
+/** Fermeture à la demande de l'utilisateur : confirme s'il y a une saisie en cours. */
+async function requestCloseModal(id) {
+  const el = document.getElementById(id || 'modalDynamic');
+  if (!el) return;
+  if (el.dataset.dirty && !await confirmDialog({ title: 'Fermer sans enregistrer ?', body: 'Ce que vous avez saisi sera perdu.', confirmLabel: 'Fermer sans enregistrer', cancelLabel: 'Continuer la saisie', danger: true })) return;
+  _closeOverlay(el);
 }
 
-// ─── RDV ACTIONS ─────────────────────────────────────────────────────────────
-async function modifierRdv(rdvId, dateActuelle, heureActuelle) {
-  openEditRdvModal(rdvId);
-}
+document.addEventListener('input', e => {
+  if (['range', 'search', 'file'].includes(e.target.type)) return;
+  const o = e.target.closest('.modal-overlay:not(.confirm-overlay)');
+  if (o) o.dataset.dirty = '1';
+});
+document.addEventListener('mousedown', e => { window._dlgDown = e.target; });
+document.addEventListener('click', e => {
+  // mousedown et click sur le fond : une sélection de texte qui déborde ne ferme rien
+  if (e.target.classList?.contains('modal-overlay') && window._dlgDown === e.target) _dismissOverlay(e.target);
+});
+function _dismissOverlay(el) { if (el._dismiss) el._dismiss(); else requestCloseModal(el.id); }
 
-async function openEditRdvModal(rdvId) {
-  // Fetch current RDV data
-  const rdvs = await api('/api/rdv');
-  const r = rdvs.find(x => x.id === rdvId);
-  if (!r) { alert('RDV introuvable'); return; }
+document.addEventListener('keydown', e => {
+  const el = _topOverlay();
+  if (!el) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); _dismissOverlay(el); return; }
+  if (e.key !== 'Tab') return;
+  const f = [...el.querySelectorAll('a[href],button,input,select,textarea,summary,[tabindex]:not([tabindex="-1"])')].filter(x => !x.disabled && x.type !== 'hidden' && x.offsetParent);
+  if (!f.length) { e.preventDefault(); return; }
+  const first = f[0], last = f[f.length - 1], a = document.activeElement;
+  if (!el.contains(a) || (e.shiftKey && (a === first || a === el.querySelector('.modal')))) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+  else if (!e.shiftKey && a === last) { e.preventDefault(); first.focus(); }
+}, true);
 
-  const statutOptions = ['programmé','confirmé','en_attente','arrivé','en_cours','terminé','annulé']
-    .map(s => `<option value="${s}" ${s === r.statut ? 'selected' : ''}>${s}</option>`).join('');
-
-  document.getElementById('modalRdvTitle').textContent = 'Modifier le rendez-vous';
-  document.getElementById('modalRdvContent').innerHTML = `
-    <div class="form-row">
-      <div><label class="lbl">Patient</label>
-        <input class="input" value="${escH((r.patient_prenom||'') + ' ' + (r.patient_nom||''))} (${r.patient_id})" disabled style="opacity:.6">
-      </div>
-      <div><label class="lbl">Type</label>
-        <input class="input" id="editRdvType" value="${escH(r.type)}">
-      </div>
-    </div>
-    <div class="form-row">
-      <div><label class="lbl">Date</label><input type="date" class="input" id="editRdvDate" value="${r.date}"></div>
-      <div><label class="lbl">Heure</label><input type="time" class="input" id="editRdvHeure" value="${r.heure}"></div>
-    </div>
-    <div class="form-row">
-      <div><label class="lbl">Médecin</label><input class="input" id="editRdvMedecin" value="${escH(r.medecin)}"></div>
-      <div><label class="lbl">Statut</label><select class="input" id="editRdvStatut">${statutOptions}</select></div>
-    </div>
-    <div class="form-full"><label class="lbl">Notes</label>
-      <textarea class="input" id="editRdvNotes" rows="2">${escH(r.notes||'')}</textarea>
-    </div>
-    <div style="margin-top:14px;display:flex;gap:10px">
-      <button class="btn btn-primary" onclick="submitEditRdv('${rdvId}')">Enregistrer</button>
-      <button class="btn btn-ghost" onclick="closeModal('modalRdv')">Annuler</button>
+/**
+ * showModal(title, bodyHTML, onConfirm, options)
+ * options : { confirmLabel='Enregistrer', cancelLabel='Annuler', danger=false, size='sm'|'md'|'lg', footer=true }
+ * onConfirm garde le dialogue ouvert : appeler closeModal() quand c'est réussi. Pendant une promesse, le bouton est bloqué.
+ * Sans onConfirm : un seul bouton « Fermer ». Ancien 4e argument true : un seul bouton « OK ».
+ */
+function showModal(title, bodyHTML, onConfirm, options = {}) {
+  const okOnly = options === true;
+  const o = { confirmLabel: okOnly ? 'OK' : 'Enregistrer', cancelLabel: 'Annuler', danger: false, size: 'md', footer: true, ...(okOnly || !options ? {} : options) };
+  let el = document.getElementById('modalDynamic');
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'modal-overlay';
+    el.id = 'modalDynamic';
+    el.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalDynTitle" tabindex="-1">
+      <div class="modal-header"><h2 class="modal-title" id="modalDynTitle"></h2><button type="button" class="modal-close" onclick="requestCloseModal()" aria-label="Fermer">${icon('x')}</button></div>
+      <div id="modalDynBody"></div>
+      <div class="modal-footer" id="modalDynFooter"></div>
     </div>`;
-  openModal('modalRdv');
+    document.body.appendChild(el);
+  }
+  el.firstElementChild.className = `modal modal-${o.size}`;
+  el.firstElementChild.scrollTop = 0;
+  document.getElementById('modalDynTitle').textContent = _plain(title);
+  document.getElementById('modalDynBody').innerHTML = bodyHTML;
+  initPasswordToggles();
+  const footer = document.getElementById('modalDynFooter');
+  footer.innerHTML = !o.footer ? ''
+    : !onConfirm ? '<button type="button" class="btn" onclick="requestCloseModal()">Fermer</button>'
+    : `${okOnly ? '' : '<button type="button" class="btn" data-cancel onclick="requestCloseModal()"></button>'}<button type="button" class="btn ${o.danger ? 'btn-danger-fill' : 'btn-primary'}" id="modalDynConfirmBtn"></button>`;
+  const ok = document.getElementById('modalDynConfirmBtn');
+  if (ok) {
+    ok.textContent = o.confirmLabel;
+    if (!okOnly) footer.querySelector('[data-cancel]').textContent = o.cancelLabel;
+    ok.onclick = async () => {
+      if (ok.getAttribute('aria-busy') === 'true') return;
+      ok.setAttribute('aria-busy', 'true');
+      try { await onConfirm(); } finally { ok.removeAttribute('aria-busy'); }
+    };
+  }
+  window._dynConfirm = onConfirm;
+  _openOverlay(el);
 }
 
-async function submitEditRdv(rdvId) {
-  const payload = {
-    date:   document.getElementById('editRdvDate').value,
-    heure:  document.getElementById('editRdvHeure').value,
-    type:   document.getElementById('editRdvType').value,
-    statut: document.getElementById('editRdvStatut').value,
-    medecin:document.getElementById('editRdvMedecin').value,
-    notes:  document.getElementById('editRdvNotes').value,
-  };
-  const res = await api(`/api/rdv/${rdvId}`, 'PUT', payload);
-  if (res.ok) {
-    closeModal('modalRdv');
-    showView(currentView);
-    loadNotifications();
-    if (res.date_changed) _showRdvChangedDialog(rdvId, res);
-  } else {
-    alert(res.error || 'Erreur');
-  }
+/**
+ * confirmDialog({ title, body, confirmLabel='Confirmer', cancelLabel='Annuler', danger=false }) → Promise<boolean>
+ * body : texte brut (\n accepté). danger : bouton rouge, et le focus part sur « Annuler ».
+ */
+function confirmDialog({ title, body = '', confirmLabel = 'Confirmer', cancelLabel = 'Annuler', danger = false } = {}) {
+  return _askDialog({ title, body, confirmLabel, cancelLabel, danger }).then(v => v === true);
+}
+
+/**
+ * promptDialog({ title, label, value='', type='text', body, hint, confirmLabel='Enregistrer', required=true }) → Promise<string|null>
+ * Remplace prompt(). null si annulé. type : text, date, time, password, textarea…
+ */
+function promptDialog({ title, label, value = '', type = 'text', body = '', hint = '', confirmLabel = 'Enregistrer', cancelLabel = 'Annuler', required = true } = {}) {
+  return _askDialog({ title, body, confirmLabel, cancelLabel, field: { label, value, type, hint, required } });
+}
+
+function _askDialog({ title, body, confirmLabel, cancelLabel, danger, field }) {
+  return new Promise(resolve => {
+    const id = 'ask' + Date.now() + Math.random().toString(36).slice(2, 6);
+    const el = document.createElement('div');
+    el.className = 'modal-overlay confirm-overlay';
+    el.innerHTML = `<form class="modal modal-sm" role="${field ? 'dialog' : 'alertdialog'}" aria-modal="true" aria-labelledby="${id}t" ${body ? `aria-describedby="${id}b"` : ''} tabindex="-1" novalidate>
+      <div class="modal-header"><h2 class="modal-title" id="${id}t"></h2></div>
+      ${body ? `<p class="confirm-text" id="${id}b"></p>` : ''}
+      ${field ? `<div class="field"><label class="field-label" for="${id}f"></label>${field.type === 'textarea' ? `<textarea class="input" id="${id}f" rows="3"></textarea>` : `<input class="input" id="${id}f" type="${field.type}">`}${field.hint ? '<p class="field-hint"></p>' : ''}<p class="field-error">${icon('alert', 14)}Ce champ est obligatoire.</p></div>` : ''}
+      <div class="modal-footer"><button type="button" class="btn" data-no></button><button type="submit" class="btn ${danger ? 'btn-danger-fill' : 'btn-primary'}"></button></div>
+    </form>`;
+    const form = el.firstElementChild, no = el.querySelector('[data-no]'), yes = el.querySelector('[type=submit]'), input = field && el.querySelector('.input');
+    el.querySelector('.modal-title').textContent = title || '';
+    if (body) el.querySelector('.confirm-text').textContent = body.trim();
+    no.textContent = cancelLabel; yes.textContent = confirmLabel;
+    if (field) {
+      el.querySelector('.field-label').textContent = field.label || '';
+      if (field.hint) el.querySelector('.field-hint').textContent = field.hint;
+      input.value = field.value ?? '';
+      if (body) el.querySelector('.field').style.marginTop = '14px';
+    }
+    const done = v => { _closeOverlay(el); el.remove(); resolve(v); };
+    el._dismiss = no.onclick = () => done(field ? null : false);
+    form.onsubmit = e => {
+      e.preventDefault();
+      if (field?.required && !input.value.trim()) { input.closest('.field').classList.add('has-error'); input.focus(); return; }
+      done(field ? input.value : true);
+    };
+    document.body.appendChild(el);
+    if (field) initPasswordToggles();
+    _openOverlay(el, input || (danger ? no : yes));
+  });
+}
+
+// ─── MENUS (details.menu) ─────────────────────────────────────────────────────
+// Un seul ouvert à la fois. Placé en fixe, donc jamais coupé par un tableau ou un dialogue.
+document.addEventListener('toggle', e => {
+  const m = e.target;
+  if (!m.matches?.('details.menu') || !m.open) return;
+  document.querySelectorAll('details.menu[open]').forEach(x => { if (x !== m) x.open = false; });
+  const list = m.querySelector('.menu-list'), r = m.querySelector('summary').getBoundingClientRect();
+  Object.assign(list.style, { position: 'fixed', inset: 'auto', top: '0', left: '0' });
+  const w = list.offsetWidth, h = list.offsetHeight, start = m.classList.contains('menu-start') !== (document.documentElement.dir === 'rtl');
+  const below = r.bottom + 5 + h <= innerHeight - 8 || r.top < h + 13;
+  list.style.top = `${Math.max(8, below ? r.bottom + 5 : r.top - 5 - h)}px`;
+  list.style.left = `${Math.min(Math.max(8, start ? r.left : r.right - w), innerWidth - w - 8)}px`;
+}, true);
+const _closeMenus = () => document.querySelectorAll('details.menu[open]').forEach(m => { m.open = false; });
+document.addEventListener('click', e => { const m = e.target.closest('details.menu'); if (!m || e.target.closest('.menu-item')) _closeMenus(); });
+document.addEventListener('scroll', e => { if (!e.target.closest?.('.menu-list')) _closeMenus(); }, true);
+addEventListener('resize', _closeMenus);
+document.addEventListener('keydown', e => {
+  const m = document.querySelector('details.menu[open]');
+  if (!m) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); m.open = false; m.querySelector('summary').focus(); return; }
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  e.preventDefault();
+  const items = [...m.querySelectorAll('.menu-item:not([disabled])')], i = items.indexOf(document.activeElement);
+  items[(i + (e.key === 'ArrowDown' ? 1 : i < 0 ? 0 : -1) + items.length) % items.length]?.focus();
+}, true);
+
+// ─── RENDEZ-VOUS (actions communes) ───────────────────────────────────────────
+// Un seul vocabulaire : le cabinet a posé la date et attend l'accord du patient (« À confirmer »), ou le patient demande (« Demandé »).
+const RDV_STATUTS = { 'programmé': 'À confirmer', 'confirmé': 'Confirmé', 'en_attente': 'Demandé', 'arrivé': 'Arrivé', 'en_cours': 'En consultation', 'terminé': 'Terminé', 'annulé': 'Annulé' };
+/** statusHTML(statut) : statut de rendez-vous, point et mot. */
+function statusHTML(statut) {
+  const cls = { 'confirmé': 'ok', 'terminé': 'off', 'en_attente': 'warn', 'programmé': 'warn', 'arrivé': 'info', 'en_cours': 'info', 'annulé': 'off' }[statut] || 'off';
+  if (USER?.role === 'patient' && statut === 'programmé') return '<span class="status status-off">Prévu</span>';
+  return `<span class="status status-${cls}">${escH(RDV_STATUTS[statut] || statut)}</span>`;
+}
+
+/** Ouvre le formulaire de rendez-vous (rdv.js) avec les valeurs à jour du serveur. */
+async function openEditRdvModal(rdvId) {
+  const rdvs = await api('/api/rdv');
+  const rdv = Array.isArray(rdvs) && rdvs.find(x => x.id === rdvId);
+  if (!rdv) { toast('Rendez-vous introuvable', 'error'); return; }
+  openRdvForm({ rdv });
 }
 
 function _showRdvChangedDialog(rdvId, res) {
-  const oldStr = res.old_date
-    ? new Date(res.old_date).toLocaleDateString('fr-FR', {weekday:'long',day:'numeric',month:'long',year:'numeric'})
-      + (res.old_heure ? ` à ${res.old_heure}` : '')
-    : '';
-  const newStr = new Date(res.new_date).toLocaleDateString('fr-FR', {weekday:'long',day:'numeric',month:'long',year:'numeric'})
-    + (res.new_heure ? ` à ${res.new_heure}` : '');
-
-  showModal('📅 RDV modifié', `
-    <div style="text-align:center;margin-bottom:18px">
-      <div style="font-size:36px;margin-bottom:8px">📅</div>
-      <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:4px">Le rendez-vous a été modifié</div>
-      ${oldStr ? `<div style="font-size:12px;color:var(--text3);text-decoration:line-through;margin-bottom:4px">${escH(oldStr)}</div>` : ''}
-      <div style="font-size:14px;font-weight:700;color:var(--teal2)">${escH(newStr)}</div>
-    </div>
-    <p style="font-size:13px;color:var(--text2);text-align:center;margin-bottom:0">
-      Souhaitez-vous informer le patient par email ?
-    </p>
-  `, async () => {
-    const btn = document.getElementById('modalDynConfirmBtn');
-    if (btn) { btn.disabled = true; btn.textContent = '⏳ Envoi…'; }
-    const r = await api(`/api/rdv/${rdvId}/notify-change`, 'POST', {
-      old_date: res.old_date, old_heure: res.old_heure
-    });
+  const f = (d, h) => parseDate(d).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) + (h ? ` à ${h}` : '');
+  showModal('Prévenir le patient ?', `
+    <dl class="dl dl-row">
+      ${res.old_date ? `<div><dt>Ancienne date</dt><dd>${escH(f(res.old_date, res.old_heure))}</dd></div>` : ''}
+      <div><dt>Nouvelle date</dt><dd><strong>${escH(f(res.new_date, res.new_heure))}</strong></dd></div>
+    </dl>
+    <p class="field-hint">Le rendez-vous est déjà déplacé. Vous pouvez envoyer la nouvelle date au patient par e-mail.</p>`, async () => {
+    const r = await api(`/api/rdv/${rdvId}/notify-change`, 'POST', { old_date: res.old_date, old_heure: res.old_heure });
     closeModal();
-    if (r.ok) showToast(r.message || 'Email envoyé au patient', 'success');
-    else showToast(r.error || 'Erreur lors de l\'envoi', 'error');
-  });
-
-  // Relabel the confirm button
-  setTimeout(() => {
-    const btn = document.getElementById('modalDynConfirmBtn');
-    if (btn) btn.textContent = '✉ Envoyer un email';
-    const cancel = document.querySelector('#modalDynFooter .btn-ghost');
-    if (cancel) cancel.textContent = 'Ne pas notifier';
-  }, 0);
+    toast(r.ok ? (r.message || 'E-mail envoyé au patient') : (r.error || "L'e-mail n'a pas pu être envoyé"), r.ok ? 'success' : 'error');
+  }, { confirmLabel: "Envoyer l'e-mail", cancelLabel: 'Ne pas prévenir' });
 }
 
-async function validerRdv(rdvId, statut) {
-  await api(`/api/rdv/${rdvId}/valider`,'POST',{statut});
-  showView(currentView);
-  loadNotifications();
+function validerRdv(rdvId, statut) {
+  return once(`rdv-${rdvId}`, async () => {
+    const res = await api(`/api/rdv/${rdvId}/valider`, 'POST', { statut });
+    if (!res || res.error) toast(res?.error || "Le rendez-vous n'a pas pu être modifié", 'error');
+    else toast(statut === 'annulé' ? 'Rendez-vous annulé' : 'Rendez-vous confirmé');
+    showView(currentView);
+    loadNotifications();
+  });
 }
 
 async function deleteRdv(rdvId) {
-  if (!confirm('Supprimer ce rendez-vous ?')) return;
+  if (!await confirmDialog({ title: 'Supprimer ce rendez-vous ?', body: 'Vous pourrez annuler juste après.', confirmLabel: 'Supprimer', danger: true })) return;
   const res = await api(`/api/rdv/${rdvId}`, 'DELETE');
-  if (res && res.error) { alert(res.error); return; }
+  if (res && res.error) { toast(res.error, 'error'); return; }
   showView(currentView);
   loadNotifications();
-  showUndoToast('Rendez-vous supprimé.', async () => {
+  showUndoToast('Rendez-vous supprimé', async () => {
     await api(`/api/rdv/${rdvId}/restore`, 'POST');
     showView(currentView);
     loadNotifications();
   });
 }
 
-function openEditPatient(pid) {
-  const patient = window._currentPatient;
+// ─── MODIFIER UN PATIENT ──────────────────────────────────────────────────────
+async function openEditPatient(pid) {
+  let p = window._currentPatient;
+  if (p?.id !== pid) {   // jamais la fiche d'un autre
+    const live = navToken('edit-patient');
+    p = await api(`/api/patients/${encodeURIComponent(pid)}`);
+    if (!live()) return;
+    if (!p?.id) { toast(p?.error || 'Patient introuvable', 'error'); return; }
+  }
+  const f = (id, label, value, attrs = '', err = '') => `<div class="field"><label class="field-label" for="${id}">${label}</label><input class="input" id="${id}" value="${escA(value)}" ${attrs}>${err ? `<p class="field-error">${icon('alert', 14)}${err}</p>` : ''}</div>`;
   document.getElementById('modalEditPatientContent').innerHTML = `
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-      <div><label class="lbl">Nom</label><input class="input" id="epNom" value="${escH(patient.nom)}"></div>
-      <div><label class="lbl">Prénom</label><input class="input" id="epPrenom" value="${escH(patient.prenom)}"></div>
-      <div><label class="lbl">Date de naissance</label><input class="input" type="date" id="epDdn" value="${patient.ddn}"></div>
-      <div><label class="lbl">Sexe</label>
-        <select class="input" id="epSexe">
-          <option value="M" ${patient.sexe==='M'?'selected':''}>Masculin</option>
-          <option value="F" ${patient.sexe==='F'?'selected':''}>Féminin</option>
-        </select>
-      </div>
-      <div><label class="lbl">Téléphone</label><input class="input" id="epTel" value="${escH(patient.telephone||'')}"></div>
-      <div><label class="lbl">Email</label><input class="input" id="epEmail" value="${escH(patient.email||'')}"></div>
+    <div class="field-grid">
+      ${f('epNom', 'Nom', p.nom, '', 'Entrez le nom.')}${f('epPrenom', 'Prénom', p.prenom, '', 'Entrez le prénom.')}
+      ${f('epDdn', 'Date de naissance', p.ddn, 'type="date"')}
+      <div class="field"><label class="field-label" for="epSexe">Sexe</label><select class="input" id="epSexe"><option value="">Non renseigné</option><option value="M"${p.sexe === 'M' ? ' selected' : ''}>Masculin</option><option value="F"${p.sexe === 'F' ? ' selected' : ''}>Féminin</option></select></div>
+      ${f('epTel', 'Téléphone', p.telephone, 'type="tel"')}${f('epEmail', 'E-mail', p.email, 'type="email"')}
+      <div class="field field-wide"><label class="field-label" for="epAntecedents">Antécédents <span class="muted">(un par ligne)</span></label><textarea class="input" id="epAntecedents" rows="3">${escA((p.antecedents || []).join('\n'))}</textarea></div>
+      <div class="field field-wide"><label class="field-label" for="epAllergies">Allergies <span class="muted">(une par ligne)</span></label><textarea class="input" id="epAllergies" rows="2">${escA((p.allergies || []).join('\n'))}</textarea></div>
     </div>
-    <div style="margin-top:12px">
-      <label class="lbl">Antécédents (un par ligne)</label>
-      <textarea class="input" id="epAntecedents" rows="3">${(patient.antecedents||[]).join('\n')}</textarea>
-    </div>
-    <div style="margin-top:12px">
-      <label class="lbl">Allergies (une par ligne)</label>
-      <textarea class="input" id="epAllergies" rows="2">${(patient.allergies||[]).join('\n')}</textarea>
-    </div>
-    <div style="display:flex;gap:10px;margin-top:18px;justify-content:flex-end">
-      <button class="btn btn-ghost" onclick="closeModal('modalEditPatient')">Annuler</button>
-      <button class="btn btn-primary" onclick="submitEditPatient('${pid}')">Enregistrer</button>
+    <div class="modal-footer">
+      <button type="button" class="btn" onclick="requestCloseModal('modalEditPatient')">Annuler</button>
+      <button type="button" class="btn btn-primary" onclick="submitEditPatient('${escA(pid)}')">Enregistrer</button>
     </div>`;
   openModal('modalEditPatient');
 }
 
-async function submitEditPatient(pid) {
-  const body = {
-    nom:         document.getElementById('epNom').value.trim(),
-    prenom:      document.getElementById('epPrenom').value.trim(),
-    ddn:         document.getElementById('epDdn').value,
-    sexe:        document.getElementById('epSexe').value,
-    telephone:   document.getElementById('epTel').value.trim(),
-    email:       document.getElementById('epEmail').value.trim(),
-    antecedents: document.getElementById('epAntecedents').value.split('\n').map(s=>s.trim()).filter(Boolean),
-    allergies:   document.getElementById('epAllergies').value.split('\n').map(s=>s.trim()).filter(Boolean),
-  };
-  const res = await api(`/api/patients/${pid}`, 'PUT', body);
-  if (res.ok) {
-    closeModal('modalEditPatient');
-    loadPatient(pid);
-  }
+function submitEditPatient(pid) { return once('edit-patient', () => _submitEditPatient(pid)); }
+async function _submitEditPatient(pid) {
+  const val = id => document.getElementById(id).value.trim();
+  const empty = ['epNom', 'epPrenom'].filter(id => { const bad = !val(id); document.getElementById(id).closest('.field').classList.toggle('has-error', bad); return bad; });
+  if (empty.length) { document.getElementById(empty[0]).focus(); return false; }
+  const lines = id => val(id).split('\n').map(s => s.trim()).filter(Boolean);
+  const res = await api(`/api/patients/${pid}`, 'PUT', {
+    nom: val('epNom'), prenom: val('epPrenom'), ddn: val('epDdn'), sexe: val('epSexe'), telephone: val('epTel'), email: val('epEmail'),
+    antecedents: lines('epAntecedents'), allergies: lines('epAllergies'),
+  });
+  if (!res.ok) { toast(res.error || "Les modifications n'ont pas pu être enregistrées", 'error'); return false; }
+  closeModal('modalEditPatient');
+  toast('Patient modifié');
+  if (currentPatientId === pid && currentView === 'patient-profile') loadPatient(pid); else loadPatientsSidebar();
 }
 
 // ─── NOTIFICATIONS ────────────────────────────────────────────────────────────
 async function loadNotifications() {
-  const notifs = await api('/api/notifications');
-  const unread = notifs.filter(n=>!n.lu).length;
+  const res = await api('/api/notifications');
+  if (!Array.isArray(res)) return;   // réseau coupé ou session finie : garder ce qui est affiché
+  const notifs = window._notifs = res;
+  const unread = notifs.filter(n => !n.lu);
   const cnt = document.getElementById('notifCount');
-  if(unread > 0) { cnt.style.display='flex'; cnt.textContent=unread; }
-  else { cnt.style.display='none'; }
-
-  // Badge unread message count on the patient Messages nav button
-  if (USER && USER.role === 'patient') {
-    const unreadMsgs = notifs.filter(n => !n.lu && n.type === 'message_medecin').length;
-    const navBtn = document.getElementById('navMesMessages');
-    if (navBtn) {
-      const existing = navBtn.querySelector('.nb');
-      if (unreadMsgs > 0) {
-        if (existing) existing.textContent = unreadMsgs;
-        else navBtn.insertAdjacentHTML('beforeend', `<span class="nb">${unreadMsgs}</span>`);
-      } else if (existing) {
-        existing.remove();
-      }
-    }
-  }
-  
-  document.getElementById('notifList').innerHTML = notifs.length ?
-    notifs.map(n=>`
-      <div class="notif-item ${n.lu?'':'unread'}" onclick="handleNotifClick('${n.id}','${n.type}','${n.patient_id||''}')">
-        <div class="notif-msg">${n.message}</div>
-        <div class="notif-time">${n.date}</div>
-      </div>`).join('') :
-    '<div style="padding:20px;text-align:center;color:var(--text3);font-size:13px">Aucune notification</div>';
+  cnt.hidden = !unread.length;
+  cnt.textContent = unread.length > 99 ? '99+' : unread.length;
+  document.getElementById('notifBtn').setAttribute('aria-label', unread.length ? `Notifications, ${unread.length} non lue${unread.length > 1 ? 's' : ''}` : 'Notifications');
+  document.getElementById('notifReadAll').style.display = unread.length ? '' : 'none';
+  if (USER?.role === 'patient') setNavCount('mes-messages', unread.filter(n => n.type === 'message_medecin').length);
+  else if (USER?.role === 'medecin' && !(window._sidebarPatients || []).some(p => 'nb_questions' in p)) setNavCount('questions-medecin', unread.filter(n => n.type === 'question').length);
+  document.getElementById('notifList').innerHTML = notifs.map(notifItemHTML).join('')
+    || '<div class="empty" style="padding:18px 16px"><p class="empty-title">Aucune notification</p><p class="empty-text">Les demandes et les messages arrivent ici.</p></div>';
+}
+/** Une notification, cliquable. Sert aussi à « Activité récente ». */
+function notifItemHTML(n) {
+  return `<button type="button" class="notif-item ${n.lu ? '' : 'unread'}" data-nid="${escA(n.id)}" data-type="${escA(n.type)}" data-pid="${escA(n.patient_id)}"><span class="notif-msg">${escH(stripEmoji(n.message))}</span><span class="notif-time">${escH(fmtWhen(n.date))}</span></button>`;
+}
+/** fmtWhen('2026-12-26 09:10') → « Aujourd'hui à 09:10 », « Hier », sinon la date. */
+function fmtWhen(s) {
+  const d = parseDate(s);
+  if (isNaN(d)) return s || '';
+  const days = Math.round((new Date(todayISO()) - new Date(todayISO(d))) / 86400000);
+  const h = /\d{2}:\d{2}/.test(s) ? ` à ${d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}` : '';
+  return (days === 0 ? "Aujourd'hui" : days === 1 ? 'Hier' : d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) })) + h;
 }
 
-function toggleNotifs() { notifOpen=!notifOpen; document.getElementById('notifPanel').classList.toggle('open',notifOpen); }
-document.addEventListener('click', e=>{ if(!e.target.closest('.notif-panel')&&!e.target.closest('.notif-btn')){ notifOpen=false; document.getElementById('notifPanel').classList.remove('open'); }});
-
-async function handleNotifClick(nid, type, pid) {
-  await api(`/api/notifications/${nid}/lu`, 'POST');
-  toggleNotifs();
-  loadNotifications();
-
-  // Navigate to the relevant page/tab
-  if (USER.role === 'medecin') {
-    const TAB = {
-      'document_uploaded': 'media',
-      'question':          'qst',
-      'chirurgie':         'suivi',
-      'rdv_urgent':        'rdvp',
-      'rdv_demande':       'rdvp',
-      'rdv_validé':        'rdvp',
-    };
-    const tab = TAB[type] || null;
-
-    if (type === 'rdv_urgent' || type === 'rdv_demande') {
-      // Go to agenda so the doctor can act on it directly
-      if (pid) {
-        window._pendingTab = 'rdvp';
-        await loadPatient(pid);
-      } else {
-        showView('agenda');
-      }
-    } else if (type === 'import') {
-      // Nothing specific — stay on current view
-    } else if (type === 'message_patient' && pid) {
-      // Open the conversation modal directly
-      if (typeof openMessageModal === 'function') openMessageModal(pid, '', '');
-    } else if (pid) {
-      window._pendingTab = tab;
-      await loadPatient(pid);
-    }
-  } else {
-    // Patient side
-    if (type === 'reponse' || type === 'question') showView('mes-questions');
-    else if (type === 'message_medecin')           showView('mes-messages');
-    else if (type === 'rdv_validé')               showView('mes-rdv');
-    else if (type === 'document_uploaded')         showView('mes-documents');
-  }
+function _setNotifOpen(open) {
+  notifOpen = open;
+  document.getElementById('notifPanel').classList.toggle('open', open);
+  document.getElementById('notifBtn').setAttribute('aria-expanded', open);
 }
-
-function _applyPendingTab() {
-  if (!window._pendingTab) return;
-  const tab = window._pendingTab;
-  window._pendingTab = null;
-  const btn = document.querySelector(`.tab-btn[onclick*="switchTab('${tab}'"]`);
-  if (btn) { btn.click(); }
-}
-
-async function markNotifLu(nid) { await api(`/api/notifications/${nid}/lu`,'POST'); loadNotifications(); }
-
-// ─── NOTES RAPIDES ────────────────────────────────────────────────────────────
-function getNotes() {
-  try { return JSON.parse(localStorage.getItem('ophtalmo_notes') || '[]'); } catch { return []; }
-}
-function saveNotes(notes) { localStorage.setItem('ophtalmo_notes', JSON.stringify(notes)); }
-
-function renderNotesList() {
-  const notes = getNotes();
-  if (!notes.length) return '<div style="color:var(--text3);font-size:13px">Aucune note</div>';
-  return notes.map((n, i) => `
-    <div style="display:flex;align-items:flex-start;gap:8px;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:10px 12px">
-      <div style="flex:1;font-size:13px;color:var(--text);white-space:pre-wrap">${n.text}</div>
-      <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex-shrink:0">
-        <div style="font-size:10px;color:var(--text3)">${n.date}</div>
-        <button class="btn btn-ghost btn-sm" style="font-size:10px;padding:2px 6px" onclick="deleteNote(${i})">✕</button>
-      </div>
-    </div>`).join('');
-}
-
-function addNote() {
-  const input = document.getElementById('noteInput');
-  const text  = input.value.trim();
-  if (!text) return;
-  const notes = getNotes();
-  notes.unshift({ text, date: new Date().toLocaleDateString('fr-FR', {day:'2-digit', month:'short', hour:'2-digit', minute:'2-digit'}) });
-  saveNotes(notes);
-  input.value = '';
-  document.getElementById('notesList').innerHTML = renderNotesList();
-}
-
-function deleteNote(i) {
-  const notes = getNotes();
-  notes.splice(i, 1);
-  saveNotes(notes);
-  document.getElementById('notesList').innerHTML = renderNotesList();
-}
-
-// ─── RECHERCHE GLOBALE ────────────────────────────────────────────────────────
-let _searchTimer = null;
-function globalSearchDebounce() {
-  clearTimeout(_searchTimer);
-  _searchTimer = setTimeout(runGlobalSearch, 250);
-}
-
-async function runGlobalSearch() {
-  const q = document.getElementById('globalSearchInput').value.trim();
-  const dd = document.getElementById('globalSearchDropdown');
-  if (q.length < 2) { dd.classList.remove('open'); return; }
-  dd.innerHTML = '<div style="padding:12px 14px;color:var(--text3);font-size:13px">Recherche…</div>';
-  dd.classList.add('open');
-  const results = await api(`/api/search?q=${encodeURIComponent(q)}`);
-  if (!results.length) {
-    dd.innerHTML = '<div style="padding:12px 14px;color:var(--text3);font-size:13px">Aucun résultat</div>';
-    return;
-  }
-  dd.innerHTML = results.map(r => `
-    <div class="gsd-item" onclick="globalSearchSelect('${r.pid}')">
-      <div class="gsd-icon">${r.type === 'patient' ? '👤' : '📋'}</div>
-      <div>
-        <div class="gsd-label">${r.label}</div>
-        <div class="gsd-sub">${r.sub}</div>
-      </div>
-    </div>`).join('');
-}
-
-function globalSearchSelect(pid) {
-  closeGlobalSearch();
-  loadPatient(pid);
-}
-
-function closeGlobalSearch() {
-  document.getElementById('globalSearchInput').value = '';
-  document.getElementById('globalSearchDropdown').classList.remove('open');
-}
-
+function toggleNotifs() { _setNotifOpen(!notifOpen); }
 document.addEventListener('click', e => {
-  if (!e.target.closest('.global-search-wrap')) closeGlobalSearch();
+  const item = e.target.closest('.notif-item[data-nid]');
+  if (item) { handleNotifClick(item.dataset.nid, item.dataset.type, item.dataset.pid); return; }
+  if (notifOpen && !e.target.closest('.notif-panel') && !e.target.closest('.notif-btn')) _setNotifOpen(false);
 });
 
-function toggleRdvDetail(rdvId) {
-  const el = document.getElementById('rdv-detail-' + rdvId);
-  if (!el) return;
-  const btn = el.closest('.rdv-card').querySelector('.btn-ghost');
-  const open = el.style.display !== 'none';
-  el.style.display = open ? 'none' : 'block';
-  btn.textContent = open ? '+ infos' : '- infos';
+async function handleNotifClick(nid, type, pid) {
+  _setNotifOpen(false);
+  api(`/api/notifications/${nid}/lu`, 'POST').then(loadNotifications);   // ne pas attendre pour naviguer
+  if (USER.role === 'medecin') {
+    if (type === 'import') return;
+    if (type === 'message_patient' && pid) { openMessageModal(pid, '', ''); return; }
+    if (!pid) { if (type === 'rdv_urgent' || type === 'rdv_demande') showView('agenda'); return; }
+    window._pendingTab = { document_uploaded: 'media', question: 'qst', chirurgie: 'suivi', rdv_urgent: 'rdvp', rdv_demande: 'rdvp', 'rdv_validé': 'rdvp' }[type] || null;
+    await loadPatient(pid);
+  } else {
+    const v = { reponse: 'mes-questions', question: 'mes-questions', message_medecin: 'mes-messages', 'rdv_validé': 'mes-rdv', document_uploaded: 'mes-documents' }[type];
+    if (v) showView(v);
+  }
 }
-
+async function markAllNotifsLu() {
+  await Promise.all((window._notifs || []).filter(n => !n.lu).map(n => api(`/api/notifications/${n.id}/lu`, 'POST')));
+  loadNotifications();
+}
 async function clearActivite() {
-  if (!confirm('Effacer tout l\'historique d\'activité ?')) return;
+  if (!await confirmDialog({ title: "Effacer tout l'historique d'activité ?", body: 'Les notifications seront supprimées. Les dossiers ne changent pas.', confirmLabel: 'Effacer', danger: true })) return;
   await api('/api/notifications', 'DELETE');
   loadNotifications();
   showView('dashboard-medecin');
 }
 
-// ─── TABS ─────────────────────────────────────────────────────────────────────
-function switchTab(tab, pid, btn) {
-  document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
-  document.querySelectorAll('.tab-content').forEach(t=>t.classList.remove('active'));
-  btn.classList.add('active');
-  document.getElementById('tab-'+tab).classList.add('active');
+// ─── NOTES RAPIDES (gardées dans ce navigateur) ───────────────────────────────
+// Une liste par compte. Les notes d'avant, sans propriétaire, vont au premier médecin qui se connecte ici.
+const _notesKey = () => `ophtalmo_notes_${USER?.id}`;
+function getNotes() {
+  const old = localStorage.getItem('ophtalmo_notes');
+  if (old && USER) { if (!localStorage.getItem(_notesKey())) localStorage.setItem(_notesKey(), old); localStorage.removeItem('ophtalmo_notes'); }
+  try { return JSON.parse(localStorage.getItem(_notesKey()) || '[]'); } catch { return []; }
+}
+function saveNotes(notes) { localStorage.setItem(_notesKey(), JSON.stringify(notes)); }
+function renderNotesList() {
+  const notes = getNotes();
+  if (!notes.length) return '<p class="muted">Aucune note.</p>';
+  return `<ul class="list">${notes.map((n, i) => `
+    <li class="list-row"><div class="list-main"><div>${escH(n.text)}</div><div class="list-sub">${escH(n.date)}</div></div>
+      <div class="list-end"><button type="button" class="btn btn-quiet btn-icon btn-sm" aria-label="Supprimer la note" title="Supprimer la note" onclick="deleteNote(${i})">${icon('x', 14)}</button></div></li>`).join('')}</ul>`;
+}
+function addNote() {
+  const input = document.getElementById('noteInput'), text = input.value.trim();
+  if (!text) return;
+  saveNotes([{ text, date: new Date().toLocaleDateString('fr-FR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) }, ...getNotes()]);
+  input.value = '';
+  document.getElementById('notesList').innerHTML = renderNotesList();
+}
+function deleteNote(i) {
+  const before = getNotes();
+  saveNotes(before.filter((_, k) => k !== i));
+  const draw = () => { const el = document.getElementById('notesList'); if (el) el.innerHTML = renderNotesList(); };
+  draw();
+  showUndoToast('Note supprimée', () => { saveNotes(before); draw(); });
 }
 
-// ─── MODALS ───────────────────────────────────────────────────────────────────
-function openModal(id) { document.getElementById(id).classList.add('open'); }
-function closeModal(id) {
-  if (id) { document.getElementById(id)?.classList.remove('open'); }
-  else { document.getElementById('modalDynamic')?.classList.remove('open'); }
-}
-document.querySelectorAll('.modal-overlay').forEach(el=>el.addEventListener('click',e=>{if(e.target===el)el.classList.remove('open');}));
+// ─── RECHERCHE GLOBALE ────────────────────────────────────────────────────────
+// Patients : filtrés sur place (accents, ordre des mots). Consultations : /api/search.
+let _searchTimer = null, _searchSeq = 0;
+function globalSearchDebounce() { _drawSearch(); clearTimeout(_searchTimer); _searchTimer = setTimeout(runGlobalSearch, 220); }
 
-/** Dynamic modal — showModal(title, bodyHTML, onConfirm, confirmOnly=false) */
-function showModal(title, bodyHTML, onConfirm, confirmOnly=false) {
-  let el = document.getElementById('modalDynamic');
-  if (!el) {
-    el = document.createElement('div');
-    el.className = 'modal-overlay';
-    el.id = 'modalDynamic';
-    el.innerHTML = `<div class="modal" style="max-width:520px;width:90%">
-      <div class="modal-header" style="display:flex;justify-content:space-between;align-items:center;padding:16px 20px;border-bottom:1px solid var(--border)">
-        <h3 id="modalDynTitle" style="margin:0;font-size:15px"></h3>
-        <button class="modal-close" onclick="closeModal()">×</button>
-      </div>
-      <div id="modalDynBody" style="padding:20px"></div>
-      <div id="modalDynFooter" style="display:flex;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid var(--border)"></div>
-    </div>`;
-    el.addEventListener('click', e => { if(e.target===el) closeModal(); });
-    document.body.appendChild(el);
+function _drawSearch(consults) {
+  const q = document.getElementById('globalSearchInput').value.trim(), dd = document.getElementById('globalSearchDropdown');
+  if (q.length < 2) { _toggleSearch(false); return; }
+  const all = matchPatients(window._sidebarPatients || [], q), pats = all.slice(0, 6);
+  const row = (pid, ic, label, sub) => `<button type="button" class="gsd-item" role="option" tabindex="-1" data-pid="${escA(pid)}">${icon(ic)}<span class="gsd-label">${escH(label)}</span><span class="gsd-sub">${escH(sub)}</span></button>`;
+  dd.innerHTML = `
+    ${pats.length ? `<div class="gsd-group">Patients</div>${pats.map(p => row(p.id, 'user', _ptName(p), fmtDate(p.ddn))).join('')}` : ''}
+    ${all.length > 6 ? `<button type="button" class="gsd-item" role="option" tabindex="-1" data-all="1">${icon('users')}<span class="gsd-label">Voir les ${all.length} patients</span></button>` : ''}
+    ${consults?.length ? `<div class="gsd-group">Consultations</div>${consults.map(r => row(r.pid, 'file', stripEmoji(r.label), stripEmoji(r.sub))).join('')}` : ''}
+    ${!consults ? '<div class="gsd-note">Recherche dans les consultations…</div>' : !pats.length && !consults.length ? `<div class="gsd-note">Aucun résultat pour « ${escH(q)} »</div>` : ''}`;
+  dd.querySelector('.gsd-item')?.setAttribute('aria-selected', 'true');
+  _toggleSearch(true);
+}
+async function runGlobalSearch() {
+  const q = document.getElementById('globalSearchInput').value.trim(), seq = ++_searchSeq;
+  if (q.length < 2) return;
+  const res = await api(`/api/search?q=${encodeURIComponent(q.toLowerCase())}`);
+  if (seq !== _searchSeq || document.getElementById('globalSearchInput').value.trim() !== q) return;
+  _drawSearch(Array.isArray(res) ? res.filter(r => r.type !== 'patient').slice(0, 6) : []);
+}
+function _toggleSearch(open) {
+  document.getElementById('globalSearchDropdown').classList.toggle('open', open);
+  document.getElementById('globalSearchInput').setAttribute('aria-expanded', open);
+}
+function globalSearchKey(e) {
+  const dd = document.getElementById('globalSearchDropdown'), items = [...dd.querySelectorAll('.gsd-item')];
+  if (e.key === 'Escape') { e.preventDefault(); if (e.target.value) closeGlobalSearch(); else e.target.blur(); return; }
+  if (!items.length || !dd.classList.contains('open')) return;
+  const i = items.findIndex(x => x.getAttribute('aria-selected') === 'true');
+  if (e.key === 'Enter') { e.preventDefault(); items[Math.max(i, 0)].click(); }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const n = (i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+    items.forEach((x, k) => x.setAttribute('aria-selected', k === n));
+    items[n].scrollIntoView({ block: 'nearest' });
   }
-  document.getElementById('modalDynTitle').textContent = title;
-  document.getElementById('modalDynBody').innerHTML = bodyHTML;
-  initPasswordToggles();
-  const footer = document.getElementById('modalDynFooter');
-  if (confirmOnly) {
-    footer.innerHTML = `<button class="btn btn-primary btn-sm" onclick="if(window._dynConfirm)window._dynConfirm()">OK</button>`;
-  } else {
-    footer.innerHTML = `
-      <button class="btn btn-ghost btn-sm" onclick="closeModal()">Annuler</button>
-      <button class="btn btn-primary btn-sm" id="modalDynConfirmBtn">Confirmer</button>`;
-    document.getElementById('modalDynConfirmBtn').onclick = onConfirm;
-  }
-  window._dynConfirm = onConfirm;
-  el.classList.add('open');
 }
-
-// ─── API HELPER ───────────────────────────────────────────────────────────────
-async function api(url, method='GET', body=null) {
-  const opts = { method, headers:{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'}, credentials:'include' };
-  if(body) opts.body = JSON.stringify(body);
-  try {
-    const r = await fetch(url, opts);
-    if (r.status === 429) return {error: 'Trop de tentatives. Réessayez dans une minute.'};
-    return await r.json();
-  } catch(e) { return {error:e.message}; }
-}
-
-// ─── MOBILE SIDEBAR ───────────────────────────────────────────────────────────
-function toggleMobileSidebar() {
-  const sidebar  = document.getElementById('sidebar');
-  const overlay  = document.getElementById('sidebarOverlay');
-  const isOpen   = sidebar.classList.contains('mobile-open');
-  sidebar.classList.toggle('mobile-open', !isOpen);
-  overlay.classList.toggle('open', !isOpen);
-}
-function closeMobileSidebar() {
-  document.getElementById('sidebar').classList.remove('mobile-open');
-  document.getElementById('sidebarOverlay').classList.remove('open');
-}
-
-// ─── UNDO TOAST (for reversible deletes) ─────────────────────────────────────
-/**
- * showUndoToast(message, onUndo, duration=8000)
- * Renders a toast with an "Annuler" button. If clicked within `duration` ms,
- * calls onUndo(). After the window expires the toast fades out.
- */
-function showUndoToast(message, onUndo, duration = 8000) {
-  const container = document.getElementById('toastContainer');
-  if (!container) return;
-  const t = document.createElement('div');
-  t.className = 'toast toast-info';
-  t.innerHTML = `
-    <span class="toast-icon">↶</span>
-    <span class="toast-msg" style="flex:1">${escH(message)}</span>
-    <button class="btn btn-ghost btn-sm" style="padding:3px 10px;font-weight:600" data-undo>Annuler</button>
-    <button class="toast-close" data-close>×</button>`;
-  let called = false;
-  const finish = () => {
-    if (called) return; called = true;
-    t.classList.add('out');
-    setTimeout(() => t.remove(), 280);
-  };
-  t.querySelector('[data-undo]').addEventListener('click', async () => {
-    if (called) return; called = true;
-    try { await onUndo(); } catch(e) { console.error('undo failed', e); }
-    t.classList.add('out');
-    setTimeout(() => t.remove(), 280);
-  });
-  t.querySelector('[data-close]').addEventListener('click', finish);
-  container.appendChild(t);
-  setTimeout(finish, duration);
-}
-
-// ─── SESSION IDLE-TIMEOUT WARNING ────────────────────────────────────────────
-// Shows a banner 2 min before the server-side session expires and lets the
-// user extend by pinging /me. Reset on any meaningful user activity.
-(function initSessionWarning() {
-  let lastActivity = Date.now();
-  let warningEl    = null;
-  const WARN_BEFORE_MS = 2 * 60 * 1000;
-  const markActive = () => { lastActivity = Date.now(); if (warningEl) dismissWarn(); };
-  ['mousedown','keydown','scroll','touchstart'].forEach(ev =>
-    document.addEventListener(ev, markActive, { passive: true })
-  );
-  function dismissWarn() {
-    if (warningEl) { warningEl.remove(); warningEl = null; }
-  }
-  async function extendSession() {
-    dismissWarn();
-    lastActivity = Date.now();
-    await api('/me');   // any authed response refreshes the server-side idle stamp
-  }
-  function showWarn(secondsLeft) {
-    if (warningEl) return;
-    warningEl = document.createElement('div');
-    warningEl.style.cssText =
-      'position:fixed;top:16px;left:50%;transform:translateX(-50%);' +
-      'background:var(--amber-dim,#fff8e1);border:1px solid var(--amber,#f59e0b);' +
-      'color:#92400e;padding:12px 18px;border-radius:10px;z-index:10000;' +
-      'box-shadow:0 6px 20px rgba(0,0,0,.15);display:flex;gap:12px;align-items:center;font-size:13px';
-    warningEl.setAttribute('role', 'alert');
-    warningEl.innerHTML = `
-      <span>⏱ Votre session expirera dans ${Math.ceil(secondsLeft/60)} min.</span>
-      <button class="btn btn-primary btn-sm" id="sessionExtendBtn">Rester connecté</button>`;
-    document.body.appendChild(warningEl);
-    warningEl.querySelector('#sessionExtendBtn').onclick = extendSession;
-  }
-  setInterval(() => {
-    if (typeof USER === 'undefined' || !USER || !USER.authenticated) return;
-    const idleMin = Number(USER.session_idle_timeout || 60);
-    const idleMs  = idleMin * 60 * 1000;
-    const elapsed = Date.now() - lastActivity;
-    const remaining = idleMs - elapsed;
-    if (remaining <= 0) { dismissWarn(); return; }         // backend will clear
-    if (remaining <= WARN_BEFORE_MS) showWarn(remaining / 1000);
-  }, 15000);
-})();
-
-// ─── GLOBAL KEYBOARD SHORTCUTS (Ctrl/Cmd+K opens global search) ──────────────
-document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-    const input = document.getElementById('globalSearchInput');
-    const wrap  = document.getElementById('globalSearchWrap');
-    if (input && wrap && wrap.style.display !== 'none') {
-      e.preventDefault();
-      input.focus();
-      input.select();
-    }
-  }
+function globalSearchSelect(pid) { closeGlobalSearch(); document.getElementById('globalSearchInput').blur(); loadPatient(pid); }
+function closeGlobalSearch() { _searchSeq++; document.getElementById('globalSearchInput').value = ''; _toggleSearch(false); }
+document.addEventListener('click', e => {
+  const it = e.target.closest('.gsd-item');
+  if (it) {
+    if (it.dataset.all) { const q = document.getElementById('globalSearchInput').value.trim(); closeGlobalSearch(); _pt.q = q; _showAllPatients = true; showView('patients'); return; }
+    globalSearchSelect(it.dataset.pid);
+  } else if (!e.target.closest('.global-search-wrap')) _toggleSearch(false);
+});
+document.addEventListener('keydown', e => {
+  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k' || document.getElementById('globalSearchWrap').hidden || !USER || _topOverlay()) return;
+  e.preventDefault();
+  const i = document.getElementById('globalSearchInput');
+  i.focus(); i.select();
 });
 
-// ─── UTILS ────────────────────────────────────────────────────────────────────
-function fmtDate(d) { return new Date(d).toLocaleDateString('fr-FR'); }
-function fmtDateLong(d) { return new Date(d).toLocaleDateString('fr-FR',{day:'numeric',month:'long',year:'numeric'}).toUpperCase(); }
-function escH(t) { const d=document.createElement('div'); d.textContent=t; return d.innerHTML.replace(/\n/g,'<br>'); }
-function escJ(s) { return (s||'').replace(/'/g,"\\'").replace(/"/g,'\\"').replace(/\n/g,' '); }
-
+// ─── MENU SUR TÉLÉPHONE ET TABLETTE ───────────────────────────────────────────
+let _drawerOpener = null;
+function toggleMobileSidebar() {
+  const open = !document.getElementById('sidebar').classList.contains('mobile-open');
+  if (!open) { closeMobileSidebar(); return; }
+  _drawerOpener = document.activeElement;
+  document.getElementById('sidebar').classList.add('mobile-open');
+  document.getElementById('sidebarOverlay').classList.add('open');
+  setTimeout(() => document.querySelector('#sidebar .nav-btn[aria-current], #sidebar .nav-btn')?.focus({ preventScroll: true }), 30);
+}
+function closeMobileSidebar() {
+  const s = document.getElementById('sidebar');
+  if (!s.classList.contains('mobile-open')) return;
+  s.classList.remove('mobile-open');
+  document.getElementById('sidebarOverlay').classList.remove('open');
+  _drawerOpener?.focus?.({ preventScroll: true });
+}
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || _topOverlay()) return;
+  if (typeof closeUserMenu === 'function') closeUserMenu();
+  if (notifOpen) { _setNotifOpen(false); document.getElementById('notifBtn').focus(); }
+  closeMobileSidebar();
+});

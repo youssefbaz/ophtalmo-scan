@@ -4,9 +4,9 @@ import hashlib
 import datetime
 from flask import Blueprint, request, jsonify, session
 from werkzeug.security import check_password_hash, generate_password_hash
-from database import get_db, current_user, log_audit, record_login_attempt, is_account_locked, add_notif, next_medecin_code
+from database import get_db, current_user, log_audit, record_login_attempt, is_account_locked, add_notif, next_medecin_code, open_session, close_session, revoke_sessions, medecin_can_access_patient
 from extensions import limiter
-from security_utils import validate_password, sanitize, get_client_ip, get_user_agent, decrypt_patient, encrypt_patient_fields, decrypt_field
+from security_utils import validate_password, sanitize, get_client_ip, get_user_agent, decrypt_patient, encrypt_patient_fields, decrypt_field, encrypt_field
 
 bp = Blueprint('auth', __name__)
 
@@ -21,18 +21,19 @@ def _trusted_serializer():
     from flask import current_app as _app
     return URLSafeTimedSerializer(_app.secret_key, salt=_TRUSTED_SALT)
 
-def _is_device_trusted(user_id: str) -> bool:
+def _is_device_trusted(user_id: str, version: int = 0) -> bool:
     token = request.cookies.get(_TRUSTED_COOKIE)
     if not token:
         return False
     try:
         payload = _trusted_serializer().loads(token, max_age=_TRUSTED_MAX_DAYS * 86400)
-        return bool(payload) and payload.get('uid') == user_id
+        # A new password also forgets the devices that skip the code.
+        return bool(payload) and payload.get('uid') == user_id and int(payload.get('sv') or 0) == int(version or 0)
     except Exception:
         return False
 
-def _mint_trusted_token(user_id: str) -> str:
-    return _trusted_serializer().dumps({'uid': user_id})
+def _mint_trusted_token(user_id: str, version: int = 0) -> str:
+    return _trusted_serializer().dumps({'uid': user_id, 'sv': int(version or 0)})
 
 
 def _attempts_remaining(db, user_id: str) -> int:
@@ -104,7 +105,7 @@ def login():
     # ── 2FA check (Step 3) ─────────────────────────────────────────────────────
     totp_enabled = row['totp_enabled'] if row['totp_enabled'] else 0
     totp_skipped_by_trusted_device = False
-    if totp_enabled and _is_device_trusted(row['id']):
+    if totp_enabled and _is_device_trusted(row['id'], row['session_version']):
         totp_enabled = 0
         totp_skipped_by_trusted_device = True
         log_audit(db, 'login_trusted_device', 'users', row['id'], user_id=row['id'],
@@ -148,8 +149,7 @@ def login():
     log_audit(db, 'login', 'users', row['id'], user_id=row['id'], detail=f"ip={ip}", ip_address=ip, user_agent=ua)
     db.commit()
 
-    session.permanent = True
-    session['username'] = username
+    open_session(row)
     resp = jsonify({
         "ok":                   True,
         "id":                   row['id'],
@@ -163,7 +163,7 @@ def login():
     remember_device = bool(data.get('remember_device'))
     if remember_device and (totp_enabled or totp_skipped_by_trusted_device):
         from flask import current_app as _app
-        token = _mint_trusted_token(row['id'])
+        token = _mint_trusted_token(row['id'], row['session_version'])
         resp.set_cookie(
             _TRUSTED_COOKIE, token,
             max_age=_TRUSTED_MAX_DAYS * 86400,
@@ -182,6 +182,7 @@ def logout():
     if u:
         db = get_db()
         log_audit(db, 'logout', 'users', u['id'], user_id=u['id'], detail=f"ip={ip}", ip_address=ip, user_agent=ua)
+        close_session(db)
         db.commit()
     session.clear()
     return jsonify({"ok": True})
@@ -321,6 +322,7 @@ def change_password():
         "UPDATE users SET password_hash=?, force_password_change=0 WHERE id=?",
         (generate_password_hash(new_pw), u['id'])
     )
+    revoke_sessions(db, u['id'], keep_current=True)
     log_audit(db, 'password_changed', 'users', u['id'], user_id=u['id'], ip_address=get_client_ip(), user_agent=get_user_agent())
     db.commit()
     return jsonify({"ok": True})
@@ -352,10 +354,15 @@ def register():
         return jsonify({"error": err}), 400
 
     db = get_db()
+    # The patient is named in the body, out of reach of the guard on URLs (app.py).
+    if role == 'patient' and patient_id and not medecin_can_access_patient(db, u['id'], patient_id):
+        return jsonify({"error": "Accès refusé"}), 403
     if db.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone():
         return jsonify({"error": "Nom d'utilisateur déjà pris"}), 409
 
     uid = str(uuid.uuid4())[:8].upper()
+    if role == 'patient':  # a patient's name is never stored in clear
+        nom, prenom = encrypt_field(nom), encrypt_field(prenom or '')
     db.execute(
         "INSERT INTO users (id, username, password_hash, role, nom, prenom, patient_id) "
         "VALUES (?,?,?,?,?,?,?)",
@@ -533,6 +540,12 @@ def forgot_password():
     # Always return the same message to prevent user enumeration
     _safe_msg = "Si un compte existe avec cet identifiant et qu'un email est associé, vous recevrez un lien de réinitialisation."
 
+    # Said to everyone before looking at the account, so it reveals nothing about it.
+    import email_notif
+    if not email_notif._smtp_available():
+        return jsonify({"ok": True, "email_available": False,
+                        "message": "L'envoi d'e-mails n'est pas activé. Demandez un nouveau mot de passe au cabinet."})
+
     if not username:
         return jsonify({"ok": True, "message": _safe_msg})
 
@@ -548,7 +561,7 @@ def forgot_password():
             "SELECT email FROM patients WHERE id=?", (user['patient_id'],)
         ).fetchone()
         if row and row['email']:
-            email = row['email']
+            email = decrypt_field(row['email'])   # stored encrypted
 
     # Invalidate any previous unused tokens for this user
     db.execute("DELETE FROM password_resets WHERE user_id=? AND used=0", (user['id'],))
@@ -563,30 +576,14 @@ def forgot_password():
 
     if email:
         try:
-            from email_notif import send_email
+            from email_notif import send_email, email_html
             host      = request.host_url.rstrip('/')
             reset_url = f"{host}/?token={token}"
-            body = f"""
-<html><body style="font-family:Arial,sans-serif;color:#222;background:#f5f5f5;padding:24px">
-<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08)">
-  <div style="background:#0e7a76;padding:22px 28px">
-    <div style="font-size:22px;font-weight:bold;color:#fff">OphtalmoScan</div>
-  </div>
-  <div style="padding:28px">
-    <h2 style="color:#0e7a76;margin-top:0">Réinitialisation de mot de passe</h2>
-    <p>Bonjour,</p>
-    <p>Vous avez demandé la réinitialisation de votre mot de passe. Cliquez sur le bouton ci-dessous :</p>
-    <div style="text-align:center;margin:24px 0">
-      <a href="{reset_url}" style="background:#0e7a76;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">
-        Réinitialiser mon mot de passe
-      </a>
-    </div>
-    <p style="color:#6b7280;font-size:13px">Ce lien expire dans 2 heures. Si vous n'avez pas fait cette demande, ignorez cet email.</p>
-    <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0">
-    <p style="color:#9ca3af;font-size:11px;margin:0">— OphtalmoScan · Ce message est généré automatiquement</p>
-  </div>
-</div>
-</body></html>"""
+            body = email_html(
+                "Choisir un nouveau mot de passe",
+                "<p>Vous avez demandé à changer votre mot de passe OphtalmoScan.</p>",
+                button=("Choisir un mot de passe", reset_url),
+                note="Ce lien est valable 2 heures. Si vous n'avez rien demandé, ignorez cet e-mail.")
             send_email(email, "Réinitialisation de votre mot de passe — OphtalmoScan", body)
         except Exception:
             pass  # email failure is silent; token still valid for admin use
@@ -622,6 +619,7 @@ def reset_password_public():
 
     db.execute("UPDATE users SET password_hash=? WHERE id=?",
                (generate_password_hash(new_password), row['user_id']))
+    revoke_sessions(db, row['user_id'])
     db.execute("UPDATE password_resets SET used=1 WHERE token=?", (token,))
     log_audit(db, 'password_reset', 'users', row['user_id'], user_id=row['user_id'], ip_address=get_client_ip(), user_agent=get_user_agent())
     db.commit()
@@ -644,7 +642,7 @@ def settings_request_pw_reset():
     user_email = (u['email'] or '').strip().lower()
     if not user_email and u.get('patient_id'):
         row = db.execute("SELECT email FROM patients WHERE id=?", (u['patient_id'],)).fetchone()
-        if row: user_email = (row['email'] or '').strip().lower()
+        if row: user_email = decrypt_field(row['email'] or '').strip().lower()
 
     if not user_email:
         return jsonify({"error": "Aucun email enregistré sur ce compte. Contactez l'administrateur."}), 400
@@ -662,32 +660,21 @@ def settings_request_pw_reset():
     db.commit()
 
     try:
-        import html as _html
-        from email_notif import send_email as _send
+        from email_notif import send_email as _send, email_html
         host      = request.host_url.rstrip('/')
         reset_url = f"{host}/?token={token}"
-        h_prenom  = _html.escape(u['prenom'] or '')
-        h_nom     = _html.escape(u['nom']    or '')
-        body = f"""<html><body style="font-family:Arial,sans-serif;color:#222;background:#f5f5f5;padding:24px">
-<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08)">
-  <div style="background:#0e7a76;padding:22px 28px"><div style="font-size:22px;font-weight:bold;color:#fff">OphtalmoScan</div></div>
-  <div style="padding:28px">
-    <h2 style="color:#0e7a76;margin-top:0">Réinitialisation de mot de passe</h2>
-    <p>Bonjour {h_prenom} {h_nom},</p>
-    <p>Cliquez sur le bouton ci-dessous pour réinitialiser votre mot de passe :</p>
-    <div style="text-align:center;margin:24px 0">
-      <a href="{reset_url}" style="background:#0e7a76;color:#fff;padding:12px 28px;border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">
-        Réinitialiser mon mot de passe
-      </a>
-    </div>
-    <p style="color:#6b7280;font-size:13px">Ce lien expire dans 2 heures.</p>
-  </div>
-</div></body></html>"""
-        _send(user_email, "Réinitialisation de votre mot de passe — OphtalmoScan", body)
+        body = email_html(
+            "Choisir un nouveau mot de passe",
+            "<p>Vous avez demandé à changer votre mot de passe OphtalmoScan.</p>",
+            button=("Choisir un mot de passe", reset_url),
+            note="Ce lien est valable 2 heures. Si vous n'avez rien demandé, ignorez cet e-mail.")
+        sent = _send(user_email, "Réinitialisation de votre mot de passe — OphtalmoScan", body)
     except Exception:
-        pass  # token still valid
+        sent = False
+    if not sent:
+        return jsonify({"error": "L'e-mail n'a pas pu être envoyé. Demandez à un administrateur de changer votre mot de passe."}), 503
 
-    return jsonify({"ok": True, "message": "Un lien de réinitialisation a été envoyé à votre adresse email."})
+    return jsonify({"ok": True, "message": "Le lien est parti à votre adresse e-mail. Il est valable 2 heures."})
 
 
 # ─── SETTINGS: PROFILE GET / UPDATE ──────────────────────────────────────────
@@ -714,9 +701,6 @@ def settings_update_profile():
     u = current_user()
     if not u:
         return jsonify({"error": "Non connecté"}), 401
-    if u['role'] not in ('medecin', 'admin'):
-        return jsonify({"error": "Modification non autorisée"}), 403
-
     data     = request.json or {}
     nom      = sanitize(data.get('nom',      ''), max_len=100)
     prenom   = sanitize(data.get('prenom',   ''), max_len=100)
@@ -733,6 +717,10 @@ def settings_update_profile():
         db.execute("UPDATE users SET theme=? WHERE id=?", (theme, u['id']))
         db.commit()
         return jsonify({"ok": True})
+
+    # Everyone may keep their theme; only staff may edit their identity.
+    if u['role'] not in ('medecin', 'admin'):
+        return jsonify({"error": "Modification non autorisée"}), 403
 
     if not nom or not prenom:
         return jsonify({"error": "Nom et prénom sont requis"}), 400
@@ -753,7 +741,7 @@ def settings_update_profile():
 
     db.execute(
         "UPDATE users SET nom=?, prenom=?, email=?, username=?, theme=? WHERE id=?",
-        (nom, prenom, email, username, theme or 'clinical', u['id'])
+        (nom, prenom, email, username, theme or u.get('theme') or 'clinical', u['id'])
     )
     log_audit(db, 'profile_updated', 'users', u['id'], user_id=u['id'], ip_address=get_client_ip(), user_agent=get_user_agent())
     db.commit()
@@ -809,7 +797,7 @@ def register_medecin():
          'medecin', nom, prenom, email, organisation, date_naissance, 'pending', mcode)
     )
     add_notif(db, "nouveau_medecin_en_attente",
-              f"🩺 Nouvelle demande médecin : Dr. {prenom} {nom} ({username}) — en attente de validation",
+              f"Nouvelle demande de compte médecin : Dr {prenom} {nom} ({username})",
               "medecin")
     log_audit(db, 'medecin_self_registered', 'users', uid, user_id=uid,
               detail=f"username={username} status=pending",

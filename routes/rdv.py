@@ -14,6 +14,39 @@ def _clean_medecin(value: str) -> str:
 
 logger = logging.getLogger(__name__)
 
+_STATUTS = {'programmé', 'programme', 'confirmé', 'en_attente', 'arrivé', 'en_cours', 'terminé', 'annulé', 'refusé'}
+
+# Parcours en salle d'attente : chaque étape a son heure.
+_ETAPES = {'arrivé': 'arrive_at', 'en_cours': 'debut_at', 'terminé': 'fin_at'}
+
+
+def _etape_times(row, statut):
+    """Times to store when an appointment moves to `statut`.
+    The step reached gets the current time (kept if already set), later steps are
+    cleared, so going back one step (undo) never leaves a wrong time behind."""
+    keys  = row.keys()
+    times = {c: (row[c] or '') if c in keys else '' for c in _ETAPES.values()}
+    if statut == row['statut']:
+        return times
+    order = list(_ETAPES)
+    rank  = order.index(statut) if statut in order else -1
+    for i, s in enumerate(order):
+        if i > rank:
+            times[_ETAPES[s]] = ''
+        elif i == rank and not times[_ETAPES[s]]:
+            times[_ETAPES[s]] = datetime.datetime.now().strftime('%H:%M')
+    return times
+
+
+def _fr_date(iso):
+    """2026-12-26 -> 26/12/2026 (unchanged if not a date)."""
+    p = str(iso or '').split('-')
+    return f"{p[2]}/{p[1]}/{p[0]}" if len(p) == 3 else str(iso or '')
+
+
+def _conflict_msg(date, heure):
+    return f"Ce patient a déjà un rendez-vous le {_fr_date(date)} à {heure}."
+
 bp = Blueprint('rdv', __name__)
 
 
@@ -49,6 +82,10 @@ def get_rdv():
         r['patient_nom']    = decrypt_field(r.get('patient_nom', '') or '')
         r['patient_prenom'] = decrypt_field(r.get('patient_prenom', '') or '')
         r['medecin'] = _clean_medecin(r.get('medecin', '') or '')
+        if u['role'] == 'patient':
+            # Note du médecin et passage en salle d'attente : pour le cabinet seulement.
+            for private in ('notes', 'arrive_at', 'debut_at', 'fin_at', 'deleted', 'deleted_at'):
+                r.pop(private, None)
     return jsonify(result)
 
 
@@ -87,7 +124,10 @@ def add_rdv():
             return jsonify({"error": "Vous ne pouvez pas demander un rendez-vous à une date passée."}), 400
 
     urgent = bool(data.get('urgent', False))
-    statut = 'en_attente' if urgent or u['role'] == 'patient' else data.get('statut', 'programmé')
+    # Un patient demande, le médecin décide : seul le médecin choisit le statut.
+    statut = 'en_attente' if u['role'] == 'patient' else data.get('statut') or ('en_attente' if urgent else 'programmé')
+    if statut not in _STATUTS:
+        return jsonify({"error": "Statut inconnu."}), 400
 
     # ── Conflict detection (same patient + date + heure already booked) ────────
     if rdv_date and rdv_heure:
@@ -97,11 +137,11 @@ def add_rdv():
             (pid, rdv_date, rdv_heure)
         ).fetchone()
         if conflict:
-            return jsonify({"error": f"Un rendez-vous existe déjà pour ce patient le {rdv_date} à {rdv_heure}."}), 409
+            return jsonify({"error": _conflict_msg(rdv_date, rdv_heure), "conflict": True}), 409
 
     rdv_id         = "RDV" + str(uuid.uuid4())[:6].upper()
     rdv_type       = data.get('type', 'Consultation')
-    rdv_medecin    = data.get('medecin', u['nom'])
+    rdv_medecin    = data.get('medecin', u['nom'] if u['role'] == 'medecin' else '')
     rdv_medecin_id = data.get('medecin_id', '') or (u['id'] if u['role'] == 'medecin' else '')
 
     try:
@@ -124,18 +164,17 @@ def add_rdv():
             ).fetchone()
             if not already_primary and not already_linked:
                 db.execute(
-                    "INSERT OR IGNORE INTO patient_doctors (patient_id, medecin_id) VALUES (?,?)",
+                    "INSERT INTO patient_doctors (patient_id, medecin_id) VALUES (?,?) ON CONFLICT DO NOTHING",
                     (pid, rdv_medecin_id)
                 )
                 is_new_patient_for_doctor = True
 
         if urgent or u['role'] == 'patient':
             if is_new_patient_for_doctor:
-                msg = (f"{'🚨 RDV URGENT' if urgent else '👤 Nouveau patient'} : "
-                       f"{p['prenom']} {p['nom']} a demandé un RDV et a été ajouté à votre liste de patients.")
+                msg = (f"{'Demande urgente' if urgent else 'Nouveau patient'} : "
+                       f"{p['prenom']} {p['nom']} demande un rendez-vous et a été ajouté à votre liste de patients.")
             else:
-                dr_suffix = f" (Dr. {rdv_medecin})" if rdv_medecin else ""
-                msg = f"{'🚨 RDV URGENT' if urgent else 'Nouveau RDV'} demandé par {p['prenom']} {p['nom']}{dr_suffix}"
+                msg = f"{'Rendez-vous urgent' if urgent else 'Rendez-vous'} demandé par {p['prenom']} {p['nom']}, le {_fr_date(rdv_date)} à {rdv_heure}"
             add_notif(db, "rdv_urgent" if urgent else "rdv_demande", msg, u['role'], pid,
                       {"rdv_id": rdv_id, "medecin_id": rdv_medecin_id},
                       medecin_id=rdv_medecin_id or None, commit=False)
@@ -147,11 +186,13 @@ def add_rdv():
         return jsonify({"error": "Erreur lors de la création du rendez-vous."}), 500
 
     # ── Send confirmation email (fire-and-forget, outside transaction) ────────
+    email = None
     if u['role'] == 'medecin' and statut == 'confirmé':
-        _send_rdv_confirmation(p, rdv_date, rdv_heure, rdv_type, rdv_medecin)
+        email = _send_rdv_confirmation(p, rdv_date, rdv_heure, rdv_type, rdv_medecin)
 
     return jsonify({
         "ok": True,
+        "email": email,
         "rdv": {
             "id": rdv_id, "date": rdv_date, "heure": rdv_heure,
             "type": rdv_type, "statut": statut,
@@ -160,45 +201,28 @@ def add_rdv():
     })
 
 
+def _email_state(p):
+    """Can this patient get an email? 'en_cours' (yes), 'non_configure' or 'sans_adresse'."""
+    import email_notif
+    if '@' not in (p.get('email') or ''):
+        return 'sans_adresse'
+    return 'en_cours' if email_notif._smtp_available() else 'non_configure'
+
+
 def _send_rdv_confirmation(p, date_str, heure, type_rdv, medecin):
-    """Fire-and-forget confirmation email after a confirmed RDV is created."""
+    """Send the confirmation in the background. Returns _email_state(): the screen says
+    'en cours d'envoi', never 'envoyé', because the result is not known yet."""
     import threading
-
-    def _send():
-        if not p.get('email') or '@' not in p['email']:
-            return
-        try:
-            import html as _html
-            from email_notif import send_email
-            h_prenom  = _html.escape(p.get('prenom') or '')
-            h_nom     = _html.escape(p.get('nom') or '')
-            h_date    = _html.escape(str(date_str))
-            h_heure   = _html.escape(str(heure))
-            h_type    = _html.escape(str(type_rdv))
-            h_medecin = _html.escape(str(medecin))
-            body = f"""<html><body style="font-family:Arial,sans-serif;color:#222;background:#f5f5f5;padding:24px">
-<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08)">
-  <div style="background:#0e7a76;padding:22px 28px"><div style="font-size:22px;font-weight:bold;color:#fff">👁 OphtalmoScan</div></div>
-  <div style="padding:28px">
-    <h2 style="color:#0e7a76;margin-top:0">Confirmation de rendez-vous</h2>
-    <p>Bonjour <strong>{h_prenom} {h_nom}</strong>,</p>
-    <p>Votre rendez-vous a été confirmé :</p>
-    <table style="width:100%;background:#f0faf9;border-radius:8px;border:1px solid #b2dfdb;border-collapse:collapse;margin:18px 0">
-      <tr><td style="padding:10px 14px;color:#555;border-bottom:1px solid #b2dfdb">📅 Date</td><td style="padding:10px 14px;font-weight:700;border-bottom:1px solid #b2dfdb">{h_date}</td></tr>
-      <tr><td style="padding:10px 14px;color:#555;border-bottom:1px solid #b2dfdb">⏰ Heure</td><td style="padding:10px 14px;font-weight:700;border-bottom:1px solid #b2dfdb">{h_heure}</td></tr>
-      <tr><td style="padding:10px 14px;color:#555;border-bottom:1px solid #b2dfdb">🔬 Type</td><td style="padding:10px 14px;border-bottom:1px solid #b2dfdb">{h_type}</td></tr>
-      <tr><td style="padding:10px 14px;color:#555">👨‍⚕️ Médecin</td><td style="padding:10px 14px">{h_medecin}</td></tr>
-    </table>
-    <p style="color:#6b7280;font-size:13px">En cas d'empêchement, merci de nous contacter dès que possible.</p>
-    <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0">
-    <p style="color:#9ca3af;font-size:11px;margin:0">— OphtalmoScan · Ce message est généré automatiquement</p>
-  </div>
-</div></body></html>"""
-            send_email(p['email'], f"Confirmation RDV — {date_str} à {heure}", body)
-        except Exception as e:
-            logger.warning(f"RDV confirmation email failed: {e}")
-
-    threading.Thread(target=_send, daemon=True).start()
+    import email_notif
+    state = _email_state(p)
+    if state == 'en_cours':
+        body = email_notif.email_html(
+            "Votre rendez-vous est confirmé", email_notif._hello(p.get('prenom') or '', p.get('nom') or ''),
+            rows=[("Date", _fr_date(date_str)), ("Heure", heure), ("Motif", type_rdv), ("Médecin", email_notif._dr(medecin))],
+            note="Vous ne pouvez pas venir ? Prévenez le cabinet dès que possible.")
+        threading.Thread(target=email_notif.send_email, daemon=True,
+                         args=(p['email'], f"Rendez-vous confirmé le {_fr_date(date_str)} à {heure}", body)).start()
+    return state
 
 
 @bp.route('/api/rdv/<rdv_id>', methods=['DELETE'])
@@ -217,7 +241,8 @@ def delete_rdv(rdv_id):
         return jsonify({"error": "Accès refusé"}), 403
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     try:
-        db.execute("UPDATE suivi_postop SET statut='annulé' WHERE rdv_id=?", (rdv_id,))
+        # Seulement une étape encore à faire : un contrôle fait ou manqué garde son état.
+        db.execute("UPDATE suivi_postop SET statut='annulé' WHERE rdv_id=? AND statut='a_faire'", (rdv_id,))
         db.execute("UPDATE rdv SET deleted=1, deleted_at=? WHERE id=?", (now, rdv_id))
         db.commit()
     except Exception as exc:
@@ -239,6 +264,8 @@ def restore_rdv(rdv_id):
     if row['medecin_id'] != u['id'] and not medecin_can_access_patient(db, u['id'], row['patient_id']):
         return jsonify({"error": "Accès refusé"}), 403
     db.execute("UPDATE rdv SET deleted=0, deleted_at=NULL WHERE id=?", (rdv_id,))
+    # La suppression avait annulé l'étape de suivi post-opératoire liée : la remettre aussi.
+    db.execute("UPDATE suivi_postop SET statut='a_faire' WHERE rdv_id=? AND statut='annulé'", (rdv_id,))
     db.commit()
     return jsonify({"ok": True})
 
@@ -256,10 +283,14 @@ def update_rdv(rdv_id):
     if row['medecin_id'] != u['id'] and not medecin_can_access_patient(db, u['id'], row['patient_id']):
         return jsonify({"error": "Accès refusé"}), 403
 
-    old_date  = row['date']
-    old_heure = row['heure']
-    new_date  = data.get('date',  old_date)
-    new_heure = data.get('heure', old_heure)
+    old_date   = row['date']
+    old_heure  = row['heure']
+    new_date   = data.get('date',  old_date)
+    new_heure  = data.get('heure', old_heure)
+    new_statut = data.get('statut', row['statut'])
+    if new_statut != row['statut'] and new_statut not in _STATUTS:
+        return jsonify({"error": "Statut inconnu."}), 400
+    times = _etape_times(row, new_statut)
 
     # Conflict check when date or time changes
     if (new_date != row['date'] or new_heure != row['heure']) and new_date and new_heure:
@@ -270,7 +301,7 @@ def update_rdv(rdv_id):
             (row['patient_id'], new_date, new_heure, rdv_id)
         ).fetchone()
         if conflict:
-            return jsonify({"error": f"Un rendez-vous existe déjà pour ce patient le {new_date} à {new_heure}."}), 409
+            return jsonify({"error": _conflict_msg(new_date, new_heure), "conflict": True}), 409
 
     if new_date and not valid_date(new_date):
         return jsonify({"error": "Format de date invalide (YYYY-MM-DD attendu)."}), 400
@@ -279,14 +310,17 @@ def update_rdv(rdv_id):
 
     try:
         db.execute(
-            "UPDATE rdv SET date=?, heure=?, type=?, statut=?, medecin=?, notes=? WHERE id=?",
+            "UPDATE rdv SET date=?, heure=?, type=?, statut=?, medecin=?, notes=?, urgent=?, "
+            "arrive_at=?, debut_at=?, fin_at=? WHERE id=?",
             (
                 new_date,
                 new_heure,
                 data.get('type',   row['type']),
-                data.get('statut', row['statut']),
+                new_statut,
                 data.get('medecin',row['medecin']),
                 data.get('notes',  row['notes']),
+                1 if data.get('urgent', row['urgent']) else 0,
+                times['arrive_at'], times['debut_at'], times['fin_at'],
                 rdv_id
             )
         )
@@ -306,6 +340,9 @@ def update_rdv(rdv_id):
         "new_heure":    new_heure,
         "patient_id":   row['patient_id'],
         "rdv_type":     data.get('type', row['type']),
+        "old_statut":   row['statut'],
+        "statut":       new_statut,
+        **times,
     })
 
 
@@ -323,60 +360,28 @@ def notify_rdv_change(rdv_id):
     if row['medecin_id'] != u['id'] and not medecin_can_access_patient(db, u['id'], row['patient_id']):
         return jsonify({"error": "Accès refusé"}), 403
 
-    from security_utils import decrypt_patient
     p_row = db.execute("SELECT * FROM patients WHERE id=?", (row['patient_id'],)).fetchone()
     if not p_row:
         return jsonify({"error": "Patient introuvable"}), 404
     p = decrypt_patient(dict(p_row))
-    email = p.get('email', '')
-    if not email or '@' not in email:
-        return jsonify({"error": "Aucune adresse email valide pour ce patient"}), 400
+    state = _email_state(p)
+    if state == 'sans_adresse':
+        return jsonify({"error": "Ce patient n'a pas d'adresse e-mail valide."}), 400
+    if state == 'non_configure':
+        return jsonify({"error": "L'envoi d'e-mails n'est pas activé. Prévenez le patient par téléphone."}), 503
 
-    old_date  = data.get('old_date',  '')
-    old_heure = data.get('old_heure', '')
-    new_date  = row['date']
-    new_heure = row['heure']
-    rdv_type  = row['type'] or 'Rendez-vous'
-
-    import html as _html, threading
-    def _send():
-        try:
-            from email_notif import send_email
-            h_prenom  = _html.escape(p.get('prenom') or '')
-            h_nom     = _html.escape(p.get('nom')    or '')
-            h_type    = _html.escape(rdv_type)
-            h_old     = _html.escape(f"{old_date} à {old_heure}") if old_date else ''
-            h_new     = _html.escape(f"{new_date} à {new_heure}")
-            h_medecin = _html.escape((row['medecin'] if 'medecin' in row.keys() else '') or '')
-            old_block = (f'<tr><td style="padding:10px 14px;color:#9ca3af;border-bottom:1px solid #e5e7eb">📅 Ancienne date</td>'
-                         f'<td style="padding:10px 14px;color:#9ca3af;text-decoration:line-through;border-bottom:1px solid #e5e7eb">{h_old}</td></tr>'
-                         if h_old else '')
-            body = f"""<html><body style="font-family:Arial,sans-serif;color:#222;background:#f5f5f5;padding:24px">
-<div style="max-width:520px;margin:0 auto;background:#fff;border-radius:10px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08)">
-  <div style="background:#0e7a76;padding:22px 28px">
-    <div style="font-size:22px;font-weight:bold;color:#fff">👁 OphtalmoScan</div>
-    <div style="font-size:13px;color:rgba(255,255,255,.8);margin-top:4px">Votre espace patient</div>
-  </div>
-  <div style="padding:28px">
-    <h2 style="color:#0e7a76;margin-top:0">Modification de votre rendez-vous</h2>
-    <p>Bonjour <strong>{h_prenom} {h_nom}</strong>,</p>
-    <p>La date de votre rendez-vous a été modifiée :</p>
-    <table style="width:100%;background:#f0faf9;border-radius:8px;border:1px solid #b2dfdb;border-collapse:collapse;margin:18px 0">
-      {old_block}
-      <tr><td style="padding:10px 14px;color:#555;border-bottom:1px solid #b2dfdb">🔬 Type</td><td style="padding:10px 14px;font-weight:700;border-bottom:1px solid #b2dfdb">{h_type}</td></tr>
-      <tr><td style="padding:10px 14px;color:#555;border-bottom:1px solid #b2dfdb">📅 Nouvelle date</td><td style="padding:10px 14px;font-weight:700;color:#0e7a76;border-bottom:1px solid #b2dfdb">{h_new}</td></tr>
-      <tr><td style="padding:10px 14px;color:#555">👨‍⚕️ Médecin</td><td style="padding:10px 14px">{h_medecin}</td></tr>
-    </table>
-    <p style="color:#6b7280;font-size:13px">En cas de question ou d'empêchement, merci de contacter le cabinet.</p>
-    <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0">
-    <p style="color:#9ca3af;font-size:11px;margin:0">— OphtalmoScan · Ce message est généré automatiquement</p>
-  </div>
-</div></body></html>"""
-            send_email(email, f"Modification de votre RDV — {new_date}", body)
-        except Exception as e:
-            logger.warning(f"notify_rdv_change email failed: {e}")
-    threading.Thread(target=_send, daemon=True).start()
-    return jsonify({"ok": True, "message": f"Email envoyé à {email}"})
+    import email_notif
+    old_date, old_heure = data.get('old_date', ''), data.get('old_heure', '')
+    rows = [("Ancienne date", f"{_fr_date(old_date)} à {old_heure}")] if old_date else []
+    rows += [("Nouvelle date", f"{_fr_date(row['date'])} à {row['heure']}"), ("Motif", row['type'] or 'Rendez-vous'),
+             ("Médecin", email_notif._dr(row['medecin']))]
+    body = email_notif.email_html(
+        "Votre rendez-vous est déplacé", email_notif._hello(p.get('prenom') or '', p.get('nom') or ''),
+        rows=rows, note="Cette date ne vous convient pas ? Prévenez le cabinet.")
+    # Envoi direct, pas en arrière-plan : le médecin doit savoir si le patient est vraiment prévenu.
+    if not email_notif.send_email(p['email'], f"Votre rendez-vous est déplacé au {_fr_date(row['date'])} à {row['heure']}", body):
+        return jsonify({"error": "L'e-mail n'est pas parti. Réessayez, ou prévenez le patient par téléphone."}), 502
+    return jsonify({"ok": True, "message": f"E-mail envoyé à {p['email']}"})
 
 
 @bp.route('/api/rdv/<rdv_id>/valider', methods=['POST'])
@@ -399,6 +404,11 @@ def valider_rdv(rdv_id):
     new_notes  = data.get('notes', row['notes'])
     new_date   = data.get('date',  row['date'])
     new_heure  = data.get('heure', row['heure'])
+    if new_statut not in _STATUTS:
+        return jsonify({"error": "Statut inconnu."}), 400
+
+    if new_statut == row['statut'] and new_date == row['date'] and new_heure == row['heure'] and new_notes == row['notes']:
+        return jsonify({"ok": True, "unchanged": True})   # double clic : ni seconde notification, ni second e-mail
 
     patient_nom    = decrypt_field(row['nom']    or '')
     patient_prenom = decrypt_field(row['prenom'] or '')
@@ -409,7 +419,8 @@ def valider_rdv(rdv_id):
             (new_statut, new_notes, new_date, new_heure, rdv_id)
         )
         add_notif(db, "rdv_validé",
-                  f"RDV confirmé pour {patient_prenom} {patient_nom} le {new_date}",
+                  f"Rendez-vous {'annulé' if new_statut in ('annulé', 'refusé') else 'confirmé'} "
+                  f"pour {patient_prenom} {patient_nom}, le {_fr_date(new_date)} à {new_heure}",
                   u['role'], row['patient_id'], commit=False)
         db.commit()
     except Exception as exc:
@@ -418,9 +429,10 @@ def valider_rdv(rdv_id):
         return jsonify({"error": "Erreur lors de la validation."}), 500
 
     # Send confirmation email (fire-and-forget, outside transaction)
+    email = None
     if new_statut == 'confirmé':
         p = db.execute("SELECT * FROM patients WHERE id=?", (row['patient_id'],)).fetchone()
         if p:
-            _send_rdv_confirmation(decrypt_patient(dict(p)), new_date, new_heure, row['type'], row['medecin'])
+            email = _send_rdv_confirmation(decrypt_patient(dict(p)), new_date, new_heure, row['type'], row['medecin'])
 
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "email": email})

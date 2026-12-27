@@ -4,12 +4,34 @@ routes/patients_surgery.py — Surgery scheduling and post-op follow-up endpoint
 import uuid, datetime, logging
 from flask import Blueprint, request, jsonify
 from database import get_db, current_user, add_notif
-from security_utils import decrypt_patient
+from security_utils import decrypt_patient, valid_date, valid_heure
 from routes.patients_helpers import _generate_suivi, SUIVI_ETAPES
 
 logger = logging.getLogger(__name__)
 
 bp = Blueprint('patients_surgery', __name__)
+
+
+def _move_suivi(db, pid, date_chirurgie):
+    """The operation date changed: steps still to do, and their appointments that are still
+    to come or to do, follow it. Steps done or missed keep their date. Returns the number moved."""
+    base  = datetime.date.fromisoformat(date_chirurgie)
+    calc  = dict(SUIVI_ETAPES)
+    moved = 0
+    for s in db.execute(
+        "SELECT id, etape, date_prevue, rdv_id FROM suivi_postop WHERE patient_id=? AND statut='a_faire'", (pid,)
+    ).fetchall():
+        if s['etape'] not in calc:
+            continue
+        date = calc[s['etape']](base).isoformat()
+        if date == s['date_prevue']:
+            continue
+        db.execute("UPDATE suivi_postop SET date_prevue=? WHERE id=?", (date, s['id']))
+        if s['rdv_id']:
+            db.execute("UPDATE rdv SET date=? WHERE id=? AND statut NOT IN ('terminé','annulé','refusé')", (date, s['rdv_id']))
+        moved += 1
+    db.commit()
+    return moved
 
 
 @bp.route('/api/patients/<pid>/chirurgie', methods=['POST'])
@@ -18,7 +40,10 @@ def set_chirurgie(pid):
     if not u or u['role'] != 'medecin':
         return jsonify({"error": "Accès refusé"}), 403
     data = request.json or {}
+    if data.get('date_chirurgie') and not valid_date(data['date_chirurgie']):
+        return jsonify({"error": "Date d'opération invalide (AAAA-MM-JJ attendu)."}), 400
     db = get_db()
+    old = db.execute("SELECT date_chirurgie FROM patients WHERE id=?", (pid,)).fetchone()
     db.execute(
         "UPDATE patients SET date_chirurgie=?, type_chirurgie=? WHERE id=?",
         (data.get('date_chirurgie',''), data.get('type_chirurgie',''), pid)
@@ -30,8 +55,10 @@ def set_chirurgie(pid):
     from security_utils import decrypt_field as _df
     u_row       = db.execute("SELECT nom, prenom FROM users WHERE id=?", (u['id'],)).fetchone()
     medecin_nom = f"{_df(u_row['prenom'] or '') if u_row else ''} {_df(u_row['nom'] or '') if u_row else ''}".strip()
-    created = 0
+    created = moved = 0
     if date_chir:
+        if old and old['date_chirurgie'] and old['date_chirurgie'] != date_chir:
+            moved = _move_suivi(db, pid, date_chir)
         created = _generate_suivi(
             db, pid, date_chir,
             medecin_nom=medecin_nom,
@@ -40,13 +67,13 @@ def set_chirurgie(pid):
             medecin_id=u['id'],
         )
     p = db.execute("SELECT prenom, nom FROM patients WHERE id=?", (pid,)).fetchone()
-    if p:
+    if p and date_chir:
         p_dec = decrypt_patient(dict(p))
-        agenda_txt = f" — {created} RDV ajoutés à l'agenda" if add_to_agenda and created else ""
-        add_notif(db, "chirurgie",
-                  f"✂️ Chirurgie planifiée pour {p_dec['prenom']} {p_dec['nom']} : {date_chir}{agenda_txt}",
+        jour = '/'.join(reversed(date_chir.split('-')))
+        agenda_txt = f". {created} contrôles ajoutés à l'agenda" if add_to_agenda and created else ""
+        add_notif(db, "chirurgie", f"Opération enregistrée pour {p_dec['prenom']} {p_dec['nom']}, le {jour}{agenda_txt}",
                   "medecin", pid)
-    return jsonify({"ok": True, "suivi_created": created, "agenda_added": add_to_agenda and created > 0})
+    return jsonify({"ok": True, "suivi_created": created, "suivi_moved": moved, "agenda_added": add_to_agenda and created > 0})
 
 
 @bp.route('/api/patients/<pid>/chirurgie', methods=['DELETE'])
@@ -82,7 +109,11 @@ def get_suivi(pid):
     rows = db.execute(
         "SELECT * FROM suivi_postop WHERE patient_id=? ORDER BY date_prevue", (pid,)
     ).fetchall()
-    return jsonify([dict(r) for r in rows])
+    steps = [dict(r) for r in rows]
+    if u['role'] == 'patient':
+        for s in steps:
+            s.pop('notes', None)  # written for the medical team
+    return jsonify(steps)
 
 
 @bp.route('/api/patients/<pid>/suivi/<sid>', methods=['PUT'])
@@ -102,6 +133,11 @@ def update_suivi(pid, sid):
     notes         = data.get('notes',         row['notes'])
     date_prevue   = data.get('date_prevue',   row['date_prevue'])
     heure         = data.get('heure',         None)
+
+    if (date_prevue and not valid_date(date_prevue)) or (date_reelle and not valid_date(date_reelle)):
+        return jsonify({"error": "Date invalide (AAAA-MM-JJ attendu)."}), 400
+    if not valid_heure(heure):
+        return jsonify({"error": "Heure invalide (HH:MM attendu)."}), 400
 
     db.execute(
         "UPDATE suivi_postop SET statut=?, date_reelle=?, historique_id=?, notes=?, date_prevue=? WHERE id=?",
@@ -185,9 +221,11 @@ def book_suivi_rdv(pid, sid):
 
     from security_utils import decrypt_field
     data      = request.json or {}
-    heure     = data.get('heure', row['heure'] or '09:00')
+    heure     = data.get('heure') or '09:00'
     date_rdv  = data.get('date',  row['date_prevue'])
     lbl       = row['etape']
+    if not valid_date(date_rdv) or not valid_heure(heure):
+        return jsonify({"error": "Date ou heure invalide."}), 400
 
     # Resolve doctor name for the RDV
     u_row = db.execute("SELECT nom, prenom FROM users WHERE id=?", (u['id'],)).fetchone()
@@ -199,7 +237,7 @@ def book_suivi_rdv(pid, sid):
         "INSERT INTO rdv (id,patient_id,date,heure,type,statut,medecin,notes,urgent,medecin_id) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)",
         (rdv_id, pid, date_rdv, heure, type_rdv, 'programmé',
-         medecin_nom, f"Suivi post-opératoire automatique — {lbl}", 0, u['id'])
+         medecin_nom, f"Contrôle post-opératoire, {lbl}", 0, u['id'])
     )
     db.execute(
         "UPDATE suivi_postop SET rdv_id=? WHERE id=?", (rdv_id, sid)
