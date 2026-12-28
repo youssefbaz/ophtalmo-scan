@@ -21,3 +21,4 @@ cryptography==44.0.2
 bleach==6.2.0
 # ── Step 7: Security headers
 flask-talisman==1.1.0
+
