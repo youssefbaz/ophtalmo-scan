@@ -602,7 +602,8 @@ class TestRDV:
     @classmethod
     def _next_date(cls):
         cls._date_counter += 1
-        return f"2026-{(cls._date_counter % 12) + 1:02d}-{(cls._date_counter % 28) + 1:02d}"
+        import datetime
+        return (datetime.date.today() + datetime.timedelta(days=30 + cls._date_counter)).isoformat()
 
     def _create_rdv(self, c, pid="P_A001", heure="10:00"):
         return c.post("/api/rdv", json={
