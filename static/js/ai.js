@@ -56,14 +56,16 @@ function _drawAiCtx() {
     ${denied ? `<div class="notice notice-warn">${icon('alert')}<div><strong>Ce patient n'a pas donné son accord pour l'IA.</strong> Son dossier ne peut pas être envoyé. Il peut donner son accord depuis son espace patient. Retirez le dossier pour poser une question générale.</div></div>` : ''}`;
 }
 
-/** Résumé clinique joint à la question. Ni nom, ni date de naissance. 500 caractères au plus côté serveur. */
+/** Résumé clinique joint à la question : antécédents, allergies et 3 dernières consultations. Ni nom, ni date de naissance. 2 500 caractères au plus, comme côté serveur. */
 function _aiContextText(p) {
-  const h = [...(p.historique || [])].sort((a, b) => (b.date || '').localeCompare(a.date || ''))[0], age = _ptAge(p.ddn);
-  const pair = (od, og, unit = '') => od || og ? `OD ${od || '?'}${unit}, OG ${og || '?'}${unit}` : '';
+  const age = _ptAge(p.ddn), pair = (od, og, unit = '') => od || og ? `OD ${od || '?'}${unit}, OG ${og || '?'}${unit}` : '';
+  const last = [...(p.historique || [])].sort((a, b) => (b.date || '').localeCompare(a.date || '')).slice(0, 3);
+  const visit = h => [`Consultation du ${fmtDate(h.date)} : ${h.diagnostic || h.motif || 'sans diagnostic noté'}.`,
+    h.motif && h.diagnostic ? `Motif : ${h.motif}.` : '', pair(h.acuite_od, h.acuite_og) ? `Acuité ${pair(h.acuite_od, h.acuite_og)}.` : '', pair(h.tension_od, h.tension_og) ? `Tonus ${pair(h.tension_od, h.tension_og, ' mmHg')}.` : '',
+    h.segment_ant ? `Segment antérieur : ${h.segment_ant}.` : '', `Traitement : ${h.traitement || 'non renseigné'}.`, h.notes ? `Notes : ${String(h.notes).slice(0, 300)}` : ''].filter(Boolean).join(' ');
   return [`${p.sexe === 'F' ? 'Patiente' : 'Patient'}${age !== null ? ` de ${age} ans` : ''}.`,
     `Antécédents : ${(p.antecedents || []).join(', ') || 'aucun renseigné'}.`, `Allergies : ${(p.allergies || []).join(', ') || 'aucune renseignée'}.`,
-    h ? `Dernière consultation le ${fmtDate(h.date)} : ${h.diagnostic || h.motif || 'sans diagnostic noté'}. Traitement : ${h.traitement || 'non renseigné'}.` : 'Aucune consultation enregistrée.',
-    h && pair(h.acuite_od, h.acuite_og) ? `Acuité ${pair(h.acuite_od, h.acuite_og)}.` : '', h && pair(h.tension_od, h.tension_og) ? `Tonus ${pair(h.tension_od, h.tension_og, ' mmHg')}.` : ''].filter(Boolean).join(' ').slice(0, 500);
+    ...(last.length ? last.map(visit) : ['Aucune consultation enregistrée.'])].join('\n').slice(0, 2500);
 }
 /** Ouvre l'assistant avec le dossier d'un patient joint. */
 async function startAiContext(pid) {
@@ -78,7 +80,7 @@ async function startAiContext(pid) {
 function clearAiContext() { aiContext = ''; aiContextPid = ''; _ai.msgs = []; showView('ai-assistant'); }
 function clearAi() { _ai.msgs = []; _drawAi(); document.getElementById('aiInput').focus(); }
 function pickAiPatient() {
-  showModal('Joindre un dossier', `<div class="field" id="aiPatField"><label class="field-label" for="aiPat">Patient</label><div class="combo"><input class="input" id="aiPat" role="combobox" aria-expanded="false" aria-controls="aiPatList" aria-autocomplete="list" autocomplete="off" placeholder="Nom ou numéro de dossier"><div class="combo-list" id="aiPatList" role="listbox" aria-label="Patients" hidden></div></div><p class="field-error">${icon('alert', 14)}Choisissez un patient dans la liste.</p><p class="field-hint">L'âge, les antécédents et la dernière consultation sont envoyés avec vos questions. Jamais le nom.</p></div>`,
+  showModal('Joindre un dossier', `<div class="field" id="aiPatField"><label class="field-label" for="aiPat">Patient</label><div class="combo"><input class="input" id="aiPat" role="combobox" aria-expanded="false" aria-controls="aiPatList" aria-autocomplete="list" autocomplete="off" placeholder="Nom ou numéro de dossier"><div class="combo-list" id="aiPatList" role="listbox" aria-label="Patients" hidden></div></div><p class="field-error">${icon('alert', 14)}Choisissez un patient dans la liste.</p><p class="field-hint">L'âge, les antécédents, les allergies et les 3 dernières consultations sont envoyés avec vos questions. Jamais le nom.</p></div>`,
     async () => { if (!pid) { document.getElementById('aiPatField').classList.add('has-error'); return; } closeModal(); await startAiContext(pid); }, { confirmLabel: 'Joindre' });
   let pid = '';
   _combo('aiPat', 'aiPatList', q => matchPatients(window._sidebarPatients || [], q).slice(0, 8).map(x => ({ id: x.id, label: _ptName(x), sub: x.ddn ? fmtDate(x.ddn) : x.id })), it => { pid = it ? it.id : ''; });
@@ -96,9 +98,11 @@ async function sendAiMsg() {
 }
 async function _aiAsk(q) {
   const msgs = _ai.msgs;
+  // Les échanges précédents partent avec la question, sinon « et chez l'enfant ? » n'a pas de sens.
+  const history = msgs.slice(0, -1).filter(m => m.role !== 'error').slice(-6).map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text }));
   _ai.busy = true;
   _drawAi();
-  const res = await api('/api/ai/question', 'POST', { question: q, context: aiContext, patient_id: aiContextPid });
+  const res = await api('/api/ai/question', 'POST', { question: q, context: aiContext, patient_id: aiContextPid, history });
   _ai.busy = false;
   if (msgs !== _ai.msgs) { _drawAi(); return; }   // conversation effacée ou patient changé entre-temps
   if (res.answer) addMsg('ai', res.answer); else addMsg('error', res.error || "L'assistant n'a pas répondu.");
@@ -121,9 +125,44 @@ function _drawAi() {
   box.innerHTML = !_ai.msgs.length ? `<h2 class="section-title">Exemples de questions</h2><ul class="list ai-ex">${AI_EXEMPLES[aiContextPid ? 'patient' : 'general'].map(x => `<li><button type="button" data-ask="${escA(x)}"${off ? ' disabled' : ''}>${escH(_nb(x))}</button></li>`).join('')}</ul>`
     : _ai.msgs.map((m, i) => m.role === 'user' ? `<div class="ai-me"><span class="sr-only">Vous : </span>${escH(m.text)}</div>`
       : m.role === 'error' ? `<div class="notice notice-alert">${icon('alert')}<div>${escH(m.text)}</div>${i === _ai.msgs.length - 1 ? '<button type="button" class="btn btn-sm" data-retry="1">Réessayer</button>' : ''}</div>`
-      : `<div class="ai-note"><div class="ai-note-label">${icon('sparkle', 15)}Brouillon à vérifier par le médecin</div><div class="ai-txt">${escH(m.text)}</div><button type="button" class="btn btn-sm" data-msg="${i}">${icon('copy', 14)}Copier</button></div>`).join('')
+      : `<div class="ai-note"><div class="ai-note-label">${icon('sparkle', 15)}Brouillon à vérifier par le médecin</div><div class="ai-txt" dir="auto">${mdHtml(m.text)}</div><button type="button" class="btn btn-sm" data-msg="${i}">${icon('copy', 14)}Copier</button></div>`).join('')
       + (_ai.busy ? '<p class="muted" role="status">L\'assistant prépare une réponse…</p>' : '');
   if (_ai.msgs.length) scrollAi();
 }
 function scrollAi() { document.getElementById('aiMessages')?.lastElementChild?.scrollIntoView({ block: 'nearest' }); }
 
+/** Markdown simple d'une réponse IA en HTML sûr : le texte est échappé avant toute mise en forme, les liens restent du texte. */
+function mdHtml(src) {
+  const inline = t => escH(t).replace(/`([^`]+)`/g, '$1').replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/(^|[\s(])\*(?!\s)([^*]+?)\*(?=$|[\s).,;:!?])/g, '$1<em>$2</em>');
+  const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => inline(c.trim()));
+  const lines = String(src || '').replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, '').replace(/\r/g, '').replace(/<br\s*\/?>/gi, ' ').split('\n'), out = [], stack = [];
+  let para = [];
+  const flush = () => { if (para.length) out.push(`<p>${para.join('<br>')}</p>`); para = []; };
+  const close = (n = 0) => { while (stack.length > n) out.push(`</li></${stack.pop().tag}>`); };
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i], item = l.match(/^(\s*)([-*•]|(\d+)[.)])\s+(.*)$/), head = l.match(/^\s*#{1,6}\s+(.*?)\s*#*$/);
+    if (item) {
+      flush();
+      const pad = item[1].length, tag = item[3] ? 'ol' : 'ul';
+      while (stack.length && pad < stack[stack.length - 1].pad) close(stack.length - 1);
+      const top = stack[stack.length - 1];
+      if (top && pad <= top.pad + 1 && top.tag === tag) out.push('</li><li>');
+      else { if (top && pad <= top.pad + 1) close(stack.length - 1); stack.push({ tag, pad }); out.push(tag === 'ol' ? `<ol start="${+item[3]}"><li>` : '<ul><li>'); }
+      out.push(inline(item[4]));
+    } else if (!l.trim()) {
+      flush();
+      const next = lines.slice(i + 1).find(x => x.trim());   // une ligne vide entre deux points ne coupe pas la liste
+      if (stack.length && !/^\s*([-*•]|\d+[.)])\s|^\s{2,}\S/.test(next || '')) close();
+    } else if (head) { flush(); close(); out.push(`<h3>${inline(head[1].replace(/\*\*/g, ''))}</h3>`); }
+    else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { flush(); close(); }
+    else if (l.includes('|') && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1] || '')) {
+      flush(); close();
+      let t = `<div class="table-wrap"><table class="table table-plain"><thead><tr>${cells(l).map(c => `<th scope="col">${c}</th>`).join('')}</tr></thead><tbody>`;
+      for (i += 2; i < lines.length && lines[i].includes('|'); i++) t += `<tr>${cells(lines[i]).map(c => `<td>${c}</td>`).join('')}</tr>`;
+      i--; out.push(t + '</tbody></table></div>');
+    } else if (stack.length && /^\s{2,}/.test(l)) out.push(` ${inline(l.trim())}`);
+    else { close(); para.push(inline(l.trim())); }
+  }
+  flush(); close();
+  return out.join('');
+}

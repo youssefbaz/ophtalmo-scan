@@ -217,7 +217,7 @@
 .ai-ctx-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
 .ai-ctx .notice { margin: 12px 0 0; }
 .ai-sent { margin-top: 8px; }
-.ai-sent p { margin-top: 6px; color: var(--ink-2); }
+.ai-sent p { margin-top: 6px; color: var(--ink-2); white-space: pre-line; }
 .ai-thread { display: flex; flex-direction: column; gap: 14px; margin-bottom: 20px; }
 .ai-thread > .section-title { margin: 0; }
 .ai-thread > .notice { margin: 0; }
@@ -227,6 +227,11 @@
 .ai-ex button:disabled { color: var(--ink-3); cursor: default; }
 .ai-me { align-self: flex-end; max-width: 86%; padding: 9px 13px; border-radius: var(--r-panel); background: var(--sel); overflow-wrap: anywhere; }
 .ai-txt { max-width: 70ch; line-height: 1.55; overflow-wrap: anywhere; }
+.ai-txt > * + * { margin-top: 10px; }
+.ai-txt h3 { margin-top: 16px; font-size: 14.5px; }
+.ai-txt > h3:first-child { margin-top: 0; }
+.ai-txt :is(ul, ol) { padding-inline-start: 20px; }
+.ai-txt li + li, .ai-txt li > :is(ul, ol) { margin-top: 4px; }
 .ai-note .ai-txt + .btn { margin-top: 12px; }
 .ai-form textarea { max-height: 40dvh; field-sizing: content; }
 .ai-send { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-top: 8px; }

@@ -2,13 +2,16 @@ from flask import Blueprint, request, jsonify
 from database import get_db, current_user, medecin_can_access_patient
 import re
 import llm
-from llm import call_llm, LLMUnavailableError, SYSTEM_OPHTHALMO
+from llm import call_llm, LLMUnavailableError, SYSTEM_ASSISTANT
 from extensions import limiter
 from security_utils import decrypt_patient
 
 bp = Blueprint('ai', __name__)
 
 _LLM_MAX_INPUT = 2000  # max chars for any user-supplied free-text before LLM
+_CONTEXT_MAX   = 2500  # patient file summary (same limit in static/js/ai.js)
+_HISTORY_TURNS = 6     # earlier messages sent back, so that a follow-up question makes sense
+_HISTORY_MAX   = 1500  # max chars for each of them
 
 
 def _sanitize_llm(text: str, max_len: int = _LLM_MAX_INPUT) -> str:
@@ -33,6 +36,17 @@ def redact_patient(text: str, patient: dict) -> str:
         if len(n) > 1:
             text = re.sub(rf'(?<!\w){re.escape(n)}(?!\w)', '[patient]', text, flags=re.I)
     return text
+
+
+def _history(raw) -> list:
+    """Earlier turns sent by the page: known roles only, starting with a question, each one capped."""
+    out = []
+    for m in (raw if isinstance(raw, list) else [])[-_HISTORY_TURNS:]:
+        if isinstance(m, dict) and m.get('role') in ('user', 'assistant') and isinstance(m.get('content'), str):
+            text = _sanitize_llm(m['content'], max_len=_HISTORY_MAX).strip()
+            if text and (out or m['role'] == 'user'):
+                out.append({"role": m['role'], "content": text})
+    return out
 
 
 def _has_ai_consent(db, patient_id: str) -> bool:
@@ -73,6 +87,7 @@ def ai_question():
         return jsonify({}), 401
     data       = request.json or {}
     question   = _sanitize_llm(data.get('question', ''))
+    history    = _history(data.get('history'))
     context    = (data.get('context') or '').strip()
     patient_id = (data.get('patient_id') or '').strip()
 
@@ -98,13 +113,15 @@ def ai_question():
                 "consent_required": True,
             }), 403
         row = db.execute("SELECT nom, prenom, email, telephone FROM patients WHERE id=?", (patient_id,)).fetchone()
-        prompt = redact_patient(f"{question}\n\nContexte patient : {_sanitize_llm(context, max_len=500)}",
-                                decrypt_patient(dict(row)) if row else {})
+        patient = decrypt_patient(dict(row)) if row else {}
+        prompt = redact_patient(f"[DOSSIER DU PATIENT]\n{_sanitize_llm(context, max_len=_CONTEXT_MAX)}\n[FIN DU DOSSIER]\n\n"
+                                f"Question : {question}" if context else question, patient)
+        history = [{**m, "content": redact_patient(m["content"], patient)} for m in history]
     else:
         prompt = question
 
     try:
-        answer = call_llm(prompt, SYSTEM_OPHTHALMO, max_tokens=800)
+        answer = call_llm(prompt, SYSTEM_ASSISTANT, max_tokens=1500, history=history)
     except LLMUnavailableError as exc:
         if not _ai_configured():
             return jsonify({"error": "L'assistant n'est pas encore activé sur ce serveur.", "not_configured": True}), 503
