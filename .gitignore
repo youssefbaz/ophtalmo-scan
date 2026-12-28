@@ -17,3 +17,7 @@ seed_test_data.py
 seed_patients.py
 seed_stress.py
 test_grog.py
+
+# Copie de la base faite avant la refonte
+*.avant-refonte
+*.avant-refonte.*.tmp

@@ -12,10 +12,31 @@ def init_db(app):
         else:
             db = sqlite3.connect(DB_PATH)
             db.row_factory = sqlite3.Row
+            _backup_before_redesign(db, DB_PATH)
         _create_tables(db)
         _seed_data(db)
         _migrate(db)
         db.close()
+
+
+def _backup_before_redesign(db, path):
+    """Copy a SQLite database made by the previous version, once, next to the original: the
+    migration that follows encrypts names for good. An error stops the start, data untouched."""
+    cols = {r[1] for r in db.execute("PRAGMA table_info(users)")}
+    dest = f"{path}.avant-refonte"
+    if not cols or 'session_version' in cols or os.path.exists(dest):
+        return
+    tmp = f"{dest}.{os.getpid()}.tmp"
+    os.close(os.open(tmp, os.O_CREAT | os.O_WRONLY, 0o600))
+    copy = sqlite3.connect(tmp)
+    try:
+        db.backup(copy)
+        if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise RuntimeError("Copie de la base invalide : démarrage arrêté, rien n'a été modifié")
+    finally:
+        copy.close()
+    os.replace(tmp, dest)
+    logger.info("Database copied before the redesign migration: %s", dest)
 
 
 def _create_tables(db):
